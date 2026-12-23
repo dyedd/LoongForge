@@ -20,9 +20,9 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "build_param_groups": (".lr_scheduler", "build_param_groups"),
     "build_scheduler": (".lr_scheduler", "build_scheduler"),
     "build_optimizer": (".optimizer", "build_optimizer"),
-    "clip_gradients": (".clip_gradients", "clip_gradients"),
-    "clean_nan_gradients": (".clip_gradients", "clean_nan_gradients"),
-    "get_grad_norm": (".clip_gradients", "get_grad_norm"),
+    "clip_gradients": (".grad_clip", "clip_gradients"),
+    "clean_nan_gradients": (".grad_clip", "clean_nan_gradients"),
+    "get_grad_norm": (".grad_clip", "get_grad_norm"),
 }
 
 

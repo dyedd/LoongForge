@@ -37,7 +37,7 @@ def parse_dtype_from_str(dtype_name: str) -> torch.dtype:
     try:
         return DTYPES[dtype_name]
     except KeyError as error:
-        raise ValueError(f"Unsupported FSDP dtype {dtype_name!r}") from error
+        raise ValueError(f"Unsupported dtype {dtype_name!r}") from error
 
 
 def configure_runtime(training_args: "TrainingArgs") -> None:
@@ -53,18 +53,6 @@ def configure_runtime(training_args: "TrainingArgs") -> None:
         torch.backends.cudnn.benchmark = True
     if training_args.disable_tf32:
         set_precision(allow_tf32=False)
-
-
-def resolve_dtype(dtype_str: str) -> torch.dtype:
-    """Convert string dtype to torch.dtype.
-    """
-    mapping = {
-        "bfloat16": torch.bfloat16,
-        "float16": torch.float16,
-        "float32": torch.float32,
-    }
-
-    return mapping[dtype_str]
 
 
 logger = logging.getLogger(__name__)

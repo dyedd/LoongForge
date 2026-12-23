@@ -23,7 +23,7 @@ import logging
 import torch
 import torch.distributed as dist
 
-from loongforge.engines.torch.utils.runtime import resolve_dtype
+from loongforge.engines.torch.utils.runtime import parse_dtype_from_str
 from loongforge.training import TrainingPhase
 from loongforge.training.embodied.sft import FinetuneTrainer
 from loongforge.training.embodied.custom.gr00t_n1_6.per_microbatch_cuda_graph import (
@@ -52,7 +52,7 @@ class GrootN1d6Trainer(FinetuneTrainer):
         super().__init__(training_args, model_cfg, data_cfg)
         self._train_step_runner: GrootN1d6PerMicrobatchCudaGraphRunner | None = None
 
-    def _wrap_model_for_training(self, model: torch.nn.Module | None = None) -> torch.nn.Module:
+    def _wrap_model_for_training(self, model: torch.nn.Module) -> torch.nn.Module:
         """Wrap the model for training, installing a CUDA graph runner when enabled.
 
         When CUDA graph is disabled this delegates to the base implementation
@@ -66,8 +66,6 @@ class GrootN1d6Trainer(FinetuneTrainer):
         if not GrootN1d6PerMicrobatchCudaGraphRunner.is_enabled(self):
             return super()._wrap_model_for_training(model)
 
-        target = self.model if model is None else model
-        assert target is not None
         training_args = self.training_args
         ctx = self.ctx
         if (
@@ -75,9 +73,9 @@ class GrootN1d6Trainer(FinetuneTrainer):
             and ctx.world_size > 1
             and training_args.cuda_graph_ddp_sync_in_graph
         ):
-            wrapped = self._ensure_engine().prepare_model(target)
+            wrapped = self._ensure_engine().prepare_model(model)
         else:
-            wrapped = target.to(dtype=resolve_dtype(training_args.dtype), device=ctx.device)
+            wrapped = model.to(dtype=parse_dtype_from_str(training_args.dtype), device=ctx.device)
 
         # When the model is not wrapped by DDP, parameters were not broadcast
         # from rank 0 by the framework — do it manually so every rank starts
@@ -88,7 +86,7 @@ class GrootN1d6Trainer(FinetuneTrainer):
                     if tensor is not None and tensor.device.type == "cuda":
                         dist.broadcast(tensor, src=0)
 
-        self._model = wrapped
+        self.model = wrapped
         self._train_step_runner = GrootN1d6PerMicrobatchCudaGraphRunner(self)
         logger.info(
             "Using model-managed train step runner: %s",

@@ -22,6 +22,18 @@ from typing import Any
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.types import FeatureType, PolicyFeature
 
+LIBERO_PROMPT_TEMPLATE: str = (
+    "A multi-view video shows that a robot {instruction} "
+    "The video is split into two horizontal views: the left view shows the "
+    "exterior camera and the right view shows the wrist camera. The robot {instruction}"
+)
+DREAMZERO_RUNTIME_EMBODIMENT_ID: int = 0
+
+
+def format_dreamzero_libero_prompt(instruction: str) -> str:
+    """Format a LIBERO instruction using the DreamZero exterior|wrist prompt template."""
+    return LIBERO_PROMPT_TEMPLATE.format(instruction=" ".join(instruction.strip().split()))
+
 
 # Backbone hyperparameters for the supported DreamZero variants.
 _BACKBONE_PRESETS: dict[str, dict] = {

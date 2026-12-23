@@ -24,7 +24,7 @@ from loongforge.engines.torch.distributed.checkpoint import (
 )
 from loongforge.engines.torch.distributed.parallel import prepare_tensor_wise_module
 from loongforge.engines.torch.distributed.utils import freeze_modules, unwrap_model
-from loongforge.engines.torch.optimizer.clip_gradients import clean_nan_gradients, clip_gradients
+from loongforge.engines.torch.optimizer.grad_clip import clean_nan_gradients, clip_gradients
 from loongforge.engines.torch.optimizer.muon_builder import (
     DEFAULT_MUON_NDIMS,
     build_muon_optimizer_from_args,
@@ -243,8 +243,7 @@ class FinetuneTrainer(TorchTrainer):
         if not self.training_args.use_tensor_wise_optimizer:
             return super()._wrap_model_for_training(model)
 
-        target = self.model if model is None else model
-        assert target is not None
+        target = self._require_model(model)
         parameter_policy = self._build_parameter_policy()
         module = self._prepare_module(target)
         tensor_wise = TensorWiseOptimizer(
@@ -259,7 +258,6 @@ class FinetuneTrainer(TorchTrainer):
         if self.ctx.is_main:
             self._log_precision_summary(tensor_wise)
         self._after_optimizer_built()
-        self._model = target
         return target
 
     def _build_parameter_policy(self) -> DefaultParameterPolicy | ParameterClassPolicy:
@@ -268,11 +266,9 @@ class FinetuneTrainer(TorchTrainer):
             return DefaultParameterPolicy(muon_ndims=DEFAULT_MUON_NDIMS)
         return DefaultParameterPolicy()
 
-    def _prepare_module(self, model: nn.Module | None = None) -> nn.Module:
+    def _prepare_module(self, model: nn.Module) -> nn.Module:
         """Prepare the compute replica for TensorWise and preserve mixed parameter dtypes."""
-        target = self.model if model is None else model
-        assert target is not None
-        return prepare_tensor_wise_module(target, self.training_args, self.ctx.device)
+        return prepare_tensor_wise_module(model, self.training_args, self.ctx.device)
 
     def _create_inner_optimizer(self, tensor_wise: TensorWiseOptimizer) -> torch.optim.Optimizer:
         """Build the optimizer over the FP32 masters owned by this rank."""
@@ -314,15 +310,13 @@ class FinetuneTrainer(TorchTrainer):
     def _build_optimizer(self, model: nn.Module | None = None) -> torch.optim.Optimizer:
         if self._tensor_wise is not None:
             return self._tensor_wise
-        target = self.model if model is None else model
-        assert target is not None
-        return self._ensure_engine().build_optimizer(target)
+        return self._ensure_engine().build_optimizer(self._require_model(model))
 
-    def _build_scheduler(self, optimizer: torch.optim.Optimizer | None = None):
+    def _build_scheduler(
+        self, optimizer: torch.optim.Optimizer | None = None
+    ) -> torch.optim.lr_scheduler.LRScheduler:
         """Build LR scheduler."""
-        target_optimizer = self.optimizer if optimizer is None else optimizer
-        assert target_optimizer is not None
-        return self._ensure_engine().build_scheduler(target_optimizer)
+        return self._ensure_engine().build_scheduler(self._require_optimizer(optimizer))
 
     def _clip_gradients(self, max_norm: float) -> float:
         """Gradient clipping. Returns the pre-clip global gradient norm."""

@@ -32,6 +32,6 @@ The Torch engine separates execution lifecycle from distributed primitives, opti
 - `_wrap_model_for_training(model)`: return a wrapped model when a family needs custom DDP graph synchronization or nested FSDP2 sharding.
 - `_build_optimizer(model)`: customize parameter grouping or optimizer selection (for example, capturable AdamW or TensorWise inner optimizers).
 - `_build_scheduler(optimizer)`: override scheduler creation when required.
-- `_captured_train_step(batch)`: supply a full-iteration CUDA graph update callable executed through `TorchEngine.run_captured_step()`.
+- `_captured_train_step()`: return a zero-argument full-iteration CUDA graph update callable executed through `TorchEngine.run_captured_step()`, where the callable executes the update and the engine records attempt and success step counts.
 - `_after_grad_norm()`: run post-norm, pre-step hooks such as asynchronous teacher prefetching.
 - `_on_train_exception()`: release trainer-owned resources cleanly before `TorchEngine.close()`.

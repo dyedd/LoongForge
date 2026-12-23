@@ -32,6 +32,6 @@ Torch 引擎按执行控制、分布式原语、优化器与通用工具分层�
 - `_wrap_model_for_training(model)`：用于需要自定义图内 DDP 同步或嵌套 FSDP2 分片的模型族。
 - `_build_optimizer(model)`：用于自定义参数分组或优化器构建（如 capturable AdamW 或 TensorWise 内层优化器）。
 - `_build_scheduler(optimizer)`：用于自定义学习率调度器。
-- `_captured_train_step(batch)`：用于提供整步 CUDA 图更新回调，由 `TorchEngine.run_captured_step()` 统一执行与计数。
+- `_captured_train_step()`：无参数钩子，返回整步 CUDA 图更新回调并交由 `TorchEngine.run_captured_step()` 执行；回调负责执行参数更新，引擎负责记录更新尝试与成功步数。
 - `_after_grad_norm()`：用于在梯度范数计算后、参数更新前执行异步预取等操作。
 - `_on_train_exception()`：用于在异常退出路径上释放训练器自有资源。

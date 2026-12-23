@@ -809,16 +809,28 @@ class LingBotVAPredictActionModel(nn.Module):
         episode_step: int = 0,
         **kwargs: Any,
     ) -> np.ndarray:
-        """Predict and drain one full action chunk of shape ``[n_steps, n_used]``."""
+        """Replan and return one full action chunk of shape ``[n_steps, n_used]``.
+
+        This entry point replans a single chunk from the current observation without
+        cross-chunk keyframe feedback and releases the temporary episode cache when done.
+        Closed-loop multi-chunk streaming requires calling :meth:`predict_action` once per
+        environment step so intermediate keyframes are buffered for the causal VAE.
+        """
         del state, dataset_stats, kwargs
-        rollout = self._ensure_action_queue(
-            images, instructions, episode_id=episode_id, episode_step=episode_step
-        )
-        chunk = list(rollout.action_queue)
-        rollout.action_queue.clear()
-        for _ in chunk:
-            rollout.advance_exec_step(self.config.action_per_frame)
-        return np.asarray(chunk, dtype=np.float32)
+        if episode_step != 0:
+            raise ValueError(
+                "predict_action_chunk replans one chunk from a single observation without "
+                "cross-chunk keyframe feedback; call predict_action() per step for streaming episodes"
+            )
+        try:
+            rollout = self._ensure_action_queue(
+                images, instructions, episode_id=episode_id, episode_step=0
+            )
+            chunk = list(rollout.action_queue)
+            rollout.action_queue.clear()
+            return np.asarray(chunk, dtype=np.float32)
+        finally:
+            self._store.release()
 
     @torch.no_grad()
     def predict_action(

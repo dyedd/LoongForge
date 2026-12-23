@@ -277,6 +277,8 @@ class DreamZeroRoboDojoEvalModel:
         instructions: list,
         state: Optional[np.ndarray],
         episode_id: str,
+        *,
+        force_generate: bool = False,
     ) -> np.ndarray | None:
         if state is None:
             raise ValueError("DreamZero RoboDojo eval requires the 14-D joint state")
@@ -290,7 +292,9 @@ class DreamZeroRoboDojoEvalModel:
             if image.ndim != 3 or image.shape[-1] not in (3, 4):
                 raise ValueError(f"expected HWC RGB view, got {image.shape}")
             buf.append(image[..., :3].astype(np.uint8))
-        if self._queue:
+        if force_generate:
+            self._queue.clear()
+        elif self._queue:
             return None
         video, prompt, state_norm, raw_state20 = self.build_inputs(str(instructions[0]), state)
         chunk = self._infer_model.predict(
@@ -316,14 +320,13 @@ class DreamZeroRoboDojoEvalModel:
         episode_step: int = 0,
         **kwargs: Any,
     ) -> np.ndarray:
-        """Predict and return one full 14-D joint action chunk."""
+        """Predict and return one fresh full 14-D joint action chunk."""
         del episode_step, kwargs
-        chunk = self._observe_and_generate_chunk(images, instructions, state, episode_id)
-        if chunk is not None:
-            return chunk
-        drained = np.asarray(list(self._queue), dtype=np.float32)
-        self._queue.clear()
-        return drained
+        chunk = self._observe_and_generate_chunk(
+            images, instructions, state, episode_id, force_generate=True
+        )
+        assert chunk is not None
+        return chunk
 
     def predict_action(
         self,

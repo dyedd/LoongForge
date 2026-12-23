@@ -7,14 +7,12 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
-import torch.nn.functional as functional
 from pydantic import JsonValue, TypeAdapter
 from transformers.feature_extraction_utils import BatchFeature
 
@@ -22,6 +20,12 @@ from loongforge.data.embodied.transforms.collator import (
     BasePreprocessor,
     PreparedBatch,
     register_preprocessor,
+)
+from loongforge.data.embodied.transforms.gr00t_rl import (
+    GrootRLPolicyProtocol,
+    encode_gr00t_observation,
+    formalize_gr00t_instruction,
+    load_gr00t_processor_options,
 )
 from loongforge.data.embodied.gr00t_n1_7.transforms.data_configuration_gr00t_n1_7 import (
     GrootN1d7DataConfig,
@@ -234,14 +238,7 @@ def resolve_gr00t_n1_7_processor_directory(checkpoint_path: Path) -> Path:
 
 def load_gr00t_n1_7_processor_options(checkpoint_path: Path) -> dict[str, JsonValue] | None:
     """Read optional GR00T-N1.7 processor_kwargs from processor_config.json."""
-    processor_path = resolve_gr00t_n1_7_processor_directory(checkpoint_path) / "processor_config.json"
-    if not processor_path.exists():
-        return None
-    processor_config = TypeAdapter(dict[str, JsonValue]).validate_json(processor_path.read_text())
-    processor_options = processor_config["processor_kwargs"]
-    if not isinstance(processor_options, dict):
-        raise ValueError("GR00T processor_kwargs must be a mapping")
-    return processor_options
+    return load_gr00t_processor_options(resolve_gr00t_n1_7_processor_directory(checkpoint_path))
 
 
 def configure_gr00t_n1_7_observation_processor(
@@ -272,7 +269,7 @@ def configure_gr00t_n1_7_observation_processor(
 
 
 def collate_gr00t_n1_7_vlm_inputs(
-    collator: Any, content: list[dict[str, Any]]
+    collator: Any, content: list[dict[str, object]]
 ) -> dict[str, torch.Tensor]:
     """Collate Qwen3-VL inputs and restore the environment batch axis on visual tensors."""
     inputs = dict(collator([{"vlm_content": sample} for sample in content])["inputs"])
@@ -287,14 +284,15 @@ def collate_gr00t_n1_7_vlm_inputs(
 
 def prepare_gr00t_n1_7_instruction(instruction: str, *, formalize_language: bool | None) -> str:
     """Format a GR00T-N1.7 language instruction (defaults to formalized text)."""
-    formalize = True if formalize_language is None else formalize_language
-    if formalize:
-        return re.sub(r"[^\w\s]", "", instruction.lower())
-    return instruction
+    return formalize_gr00t_instruction(
+        instruction,
+        formalize_language=formalize_language,
+        default=True,
+    )
 
 
 def encode_gr00t_n1_7_observation(
-    policy: Any,
+    policy: GrootRLPolicyProtocol,
     *,
     images: list[list[torch.Tensor]],
     instructions: list[str],
@@ -302,40 +300,12 @@ def encode_gr00t_n1_7_observation(
     padding_length: int = 0,
 ) -> dict[str, torch.Tensor]:
     """Encode raw camera views, instructions, and state into GR00T-N1.7 model tensors."""
-    image_batch = policy._normalize_image_batch(images, instructions)
-    image_batch = policy._apply_eval_image_transform(image_batch)
-    processor = policy._get_predict_action_processor(None)
-    if state.ndim == 2:
-        state = state[:, None]
-    if state.shape[1] != policy.config.state_history_length:
-        raise ValueError("Environment state history must match the checkpoint state_history_length")
-    raw_state = state.detach().float().cpu().numpy()
-    normalized_state = policy._normalize_state_batch(processor, raw_state.reshape(-1, raw_state.shape[-1]))
-    normalized_state = normalized_state.reshape(state.shape[0], state.shape[1], -1)
-    if policy.config.processor_config.exclude_state:
-        normalized_state.fill(0)
-    formalize = policy.config.processor_config.formalize_language
-    content = [
-        policy._build_vlm_content(
-            views,
-            prepare_gr00t_n1_7_instruction(instruction, formalize_language=formalize),
-            formalize_language=False,
-        )
-        for views, instruction in zip(image_batch, instructions, strict=True)
-    ]
-    policy._ensure_predict_action_collator()
-    collated = collate_gr00t_n1_7_vlm_inputs(policy.collator, content)
-    inputs: dict[str, torch.Tensor] = {}
-    for name, tensor in collated.items():
-        if not isinstance(tensor, torch.Tensor):
-            raise TypeError(f"GR00T observation encoder must return a tensor for {name}")
-        inputs[name] = tensor
-    for name in ("input_ids", "attention_mask"):
-        token_count = inputs[name].shape[-1]
-        if padding_length and token_count > padding_length:
-            raise ValueError(f"{name} exceeds the configured RL padding_value")
-        if padding_length:
-            inputs[name] = functional.pad(inputs[name], (0, padding_length - token_count))
-    inputs["state"] = torch.as_tensor(normalized_state, dtype=torch.float32)
-    inputs["embodiment_id"] = torch.full((len(content),), policy.embodiment_id, dtype=torch.long)
-    return inputs
+    return encode_gr00t_observation(
+        policy,
+        images=images,
+        instructions=instructions,
+        state=state,
+        collate_vlm_inputs=lambda content: collate_gr00t_n1_7_vlm_inputs(policy.collator, content),
+        default_formalize_language=True,
+        padding_length=padding_length,
+    )

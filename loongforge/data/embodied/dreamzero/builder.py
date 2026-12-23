@@ -429,12 +429,10 @@ def build_dreamzero_dataset(model_cfg, data_cfg, training_args):
 # Shared DreamZero LIBERO observation & Q99 preprocessing (data + eval + RL)
 # ---------------------------------------------------------------------------
 
-LIBERO_PROMPT_TEMPLATE: str = (
-    "A multi-view video shows that a robot {instruction} "
-    "The video is split into two horizontal views: the left view shows the "
-    "exterior camera and the right view shows the wrist camera. The robot {instruction}"
+from loongforge.models.embodied.dreamzero.model_configuration_dreamzero import (
+    DREAMZERO_RUNTIME_EMBODIMENT_ID,
+    format_dreamzero_libero_prompt,
 )
-DREAMZERO_RUNTIME_EMBODIMENT_ID: int = 0
 
 
 class DreamZeroPromptTokenizer(Protocol):
@@ -552,11 +550,6 @@ def _crop_and_resize_libero_view(view_chw: torch.Tensor) -> torch.Tensor:
         interpolation=tvf.InterpolationMode.BILINEAR,
         antialias=True,
     )
-
-
-def format_dreamzero_libero_prompt(instruction: str) -> str:
-    """Format a LIBERO instruction using the DreamZero exterior|wrist prompt template."""
-    return LIBERO_PROMPT_TEMPLATE.format(instruction=" ".join(instruction.strip().split()))
 
 
 @torch.no_grad()

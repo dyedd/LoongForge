@@ -9,7 +9,6 @@ import importlib
 
 __all__ = [
     "Gr00tN1d6",
-    "Gr00tN1d6RLHooks",
     "GrootN1d6ModelConfig",
     "GrootN1d6Policy",
 ]
@@ -17,7 +16,6 @@ __all__ = [
 _PACKAGE = "loongforge.models.embodied.gr00t_n1_6"
 _MODELING_MODULE = f"{_PACKAGE}.modeling_gr00t_n1_6"
 _TARGET_MODULES = {
-    "Gr00tN1d6RLHooks": f"{_PACKAGE}.rl_hooks",
     "GrootN1d6ModelConfig": f"{_PACKAGE}.model_configuration_gr00t_n1_6",
     "Gr00tN1d6": _MODELING_MODULE,
     "GrootN1d6Policy": _MODELING_MODULE,

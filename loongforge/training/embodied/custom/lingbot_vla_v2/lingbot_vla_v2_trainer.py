@@ -57,10 +57,8 @@ class LingbotVlaV2Trainer(FinetuneTrainer):
     def _build_parameter_policy(self) -> LingbotVlaV2ParameterPolicy:
         return LingbotVlaV2ParameterPolicy(self.model_cfg)
 
-    def _prepare_module(self, model: torch.nn.Module | None = None) -> torch.nn.Module:
-        target = self.model if model is None else model
-        assert target is not None
-        module = target.policy.to(self.ctx.device)
+    def _prepare_module(self, model: torch.nn.Module) -> torch.nn.Module:
+        module = model.policy.to(self.ctx.device)
         if self.model_cfg.gradient_checkpointing and hasattr(
             module, "gradient_checkpointing_enable"
         ):

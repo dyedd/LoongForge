@@ -18,7 +18,7 @@ from loongforge.engines.torch.distributed.fsdp_utils import (
     get_fsdp_root_sharded_params,
 )
 from loongforge.engines.torch.distributed.utils import is_dmuon_model, unwrap_model
-from loongforge.engines.torch.optimizer.clip_gradients import clip_gradients
+from loongforge.engines.torch.optimizer.grad_clip import clip_gradients
 
 logger = logging.getLogger(__name__)
 

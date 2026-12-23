@@ -34,14 +34,14 @@ from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
-from loongforge.data.embodied.dreamzero.builder import (
-    DREAMZERO_RUNTIME_EMBODIMENT_ID,
-    LIBERO_PROMPT_TEMPLATE as _LIBERO_PROMPT_TEMPLATE,
-)
 from loongforge.evaluation.embodied.factories.registry import register_factory
 from loongforge.evaluation.embodied.servers.eval_server_config import EvalServerArgs
 from loongforge.evaluation.embodied.servers.loongforge_policy import PredictActionModelSpec
-from loongforge.models.embodied.dreamzero.model_configuration_dreamzero import DreamZeroConfig
+from loongforge.models.embodied.dreamzero.model_configuration_dreamzero import (
+    DREAMZERO_RUNTIME_EMBODIMENT_ID,
+    DreamZeroConfig,
+    format_dreamzero_libero_prompt,
+)
 from loongforge.models.embodied.dreamzero.modeling_dreamzero_infer import DreamZeroInferenceModel
 from loongforge.models.embodied.registry import build_model
 
@@ -244,6 +244,8 @@ class DreamZeroLiberoEvalModel:
         instructions: list,
         state: Optional[np.ndarray],
         episode_id: str,
+        *,
+        force_generate: bool = False,
     ) -> tuple[deque, np.ndarray | None]:
         if state is None:
             raise ValueError("DreamZero LIBERO eval requires the 8D proprio state")
@@ -261,10 +263,11 @@ class DreamZeroLiberoEvalModel:
         frames, queue = self._episode(str(episode_id))
         frames.append(grid)
 
-        if queue:
+        if force_generate:
+            queue.clear()
+        elif queue:
             return queue, None
-        instruction = " ".join(str(instructions[0]).strip().split())
-        prompt = _LIBERO_PROMPT_TEMPLATE.format(instruction=instruction)
+        prompt = format_dreamzero_libero_prompt(str(instructions[0]))
         video = self._build_video(frames)
         state_norm = self._state_stats.normalize(state)
         state_norm = np.clip(state_norm, -1.0, 1.0)
@@ -303,14 +306,13 @@ class DreamZeroLiberoEvalModel:
         episode_step: int = 0,
         **kwargs: Any,
     ) -> np.ndarray:
-        """Predict and return one full action chunk of shape ``(H, action_dim)``."""
+        """Predict and return one fresh full action chunk of shape ``(H, action_dim)``."""
         del dataset_stats, episode_step, kwargs
-        queue, chunk = self._observe_and_generate_chunk(images, instructions, state, episode_id)
-        if chunk is not None:
-            return chunk
-        drained = np.asarray(list(queue), dtype=np.float32)
-        queue.clear()
-        return drained
+        _, chunk = self._observe_and_generate_chunk(
+            images, instructions, state, episode_id, force_generate=True
+        )
+        assert chunk is not None
+        return chunk
 
     def predict_action(
         self,

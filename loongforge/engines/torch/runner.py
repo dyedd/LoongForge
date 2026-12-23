@@ -17,7 +17,7 @@ from datetime import timedelta
 from enum import Enum
 from math import isfinite
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, ClassVar, Protocol, TypeVar
 
 import torch
 import torch.nn as nn
@@ -61,7 +61,7 @@ from loongforge.engines.torch.distributed.parallel import (
     release_model_cache,
 )
 from loongforge.engines.torch.distributed.utils import is_dmuon_model, unwrap_model
-from loongforge.engines.torch.optimizer.clip_gradients import clip_gradients, get_grad_norm
+from loongforge.engines.torch.optimizer.grad_clip import clip_gradients, get_grad_norm
 from loongforge.engines.torch.optimizer.dmuon import DMuonOptimizerAdapter
 from loongforge.engines.torch.optimizer.lr_scheduler import build_param_groups, build_scheduler
 from loongforge.engines.torch.optimizer.muon_builder import DEFAULT_MUON_NDIMS
@@ -99,6 +99,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+class StructuredPayload(Protocol):
+    """Structural protocol for dataclass batches, requests, and model results."""
+
+    __dataclass_fields__: ClassVar[Mapping[str, object]]
+
+
 ModelArgument = (
     torch.Tensor
     | str
@@ -107,11 +113,12 @@ ModelArgument = (
     | bool
     | None
     | Enum
+    | StructuredPayload
     | list["ModelArgument"]
     | tuple["ModelArgument", ...]
     | dict[str, "ModelArgument"]
 )
-ModelResult = torch.Tensor | dict[str, ModelArgument] | tuple[ModelArgument, ...]
+ModelResult = torch.Tensor | StructuredPayload | dict[str, ModelArgument] | tuple[ModelArgument, ...]
 StepPayloadT = TypeVar("StepPayloadT")
 
 
@@ -501,10 +508,10 @@ class TorchEngine:
 
     def forward(
         self,
-        arguments: Mapping[str, object],
+        arguments: Mapping[str, ModelArgument],
         *,
         model: nn.Module | None = None,
-    ) -> object:
+    ) -> ModelResult:
         """Run a keyword forward with a fresh AMP and FP8 context."""
         if self.closed:
             raise RuntimeError("The training engine is closed")
@@ -967,13 +974,14 @@ class TorchTrainer(ABC):
         self.model_cfg: object = model_cfg
         self.data_cfg: object = data_cfg
 
-        # Initialized in _setup() or injected by step-by-step callers.
+        # Initialized in _setup() or injected by step-by-step callers; cleared
+        # once TorchEngine binds active training state.
         self.ctx: DistributedContext | None = None
         self.engine: TorchEngine | None = None
-        self._model: nn.Module | None = None
-        self._optimizer: torch.optim.Optimizer | None = None
-        self._lr_scheduler: torch.optim.lr_scheduler.LRScheduler | None = None
-        self._completed_steps: int = 0
+        self._staged_model: nn.Module | None = None
+        self._staged_optimizer: torch.optim.Optimizer | None = None
+        self._staged_lr_scheduler: torch.optim.lr_scheduler.LRScheduler | None = None
+        self._staged_completed_steps: int = 0
         self.dataloaders: dict[str, DataLoader] = {}
         self.logger: TrainingLogger | None = None
 
@@ -992,45 +1000,78 @@ class TorchTrainer(ABC):
 
     @property
     def model(self) -> nn.Module | None:
-        if self.engine is not None and self.engine.model is not None:
+        if self.engine is not None and not self.engine.closed and self.engine.model is not None:
             return self.engine.model
-        return self._model
+        return self._staged_model
 
     @model.setter
     def model(self, value: nn.Module | None) -> None:
-        self._model = value
+        if self.engine is not None and not self.engine.closed and self.engine.model is not None:
+            self.engine.model = value
+            self._staged_model = None
+            return
+        self._staged_model = value
 
     @property
     def optimizer(self) -> torch.optim.Optimizer | None:
-        if self.engine is not None and self.engine.optimizer is not None:
+        if self.engine is not None and not self.engine.closed and self.engine.optimizer is not None:
             return self.engine.optimizer
-        return self._optimizer
+        return self._staged_optimizer
 
     @optimizer.setter
     def optimizer(self, value: torch.optim.Optimizer | None) -> None:
-        self._optimizer = value
+        if self.engine is not None and not self.engine.closed and self.engine.optimizer is not None:
+            self.engine.optimizer = value
+            self._staged_optimizer = None
+            return
+        self._staged_optimizer = value
 
     @property
     def lr_scheduler(self) -> torch.optim.lr_scheduler.LRScheduler | None:
-        if self.engine is not None and self.engine.scheduler is not None:
+        if self.engine is not None and not self.engine.closed and self.engine.scheduler is not None:
             return self.engine.scheduler
-        return self._lr_scheduler
+        return self._staged_lr_scheduler
 
     @lr_scheduler.setter
     def lr_scheduler(self, value: torch.optim.lr_scheduler.LRScheduler | None) -> None:
-        self._lr_scheduler = value
+        if self.engine is not None and not self.engine.closed and self.engine.scheduler is not None:
+            self.engine.scheduler = value
+            self._staged_lr_scheduler = None
+            return
+        self._staged_lr_scheduler = value
 
     @property
     def completed_steps(self) -> int:
         if self.engine is not None:
             return self.engine.completed_steps
-        return self._completed_steps
+        return self._staged_completed_steps
 
     @completed_steps.setter
     def completed_steps(self, value: int) -> None:
-        self._completed_steps = value
         if self.engine is not None:
             self.engine.completed_steps = value
+        else:
+            self._staged_completed_steps = value
+
+    def _clear_staged_state(self) -> None:
+        """Drop pre-bind staging references once TorchEngine owns active state."""
+        self._staged_model = None
+        self._staged_optimizer = None
+        self._staged_lr_scheduler = None
+
+    def _require_model(self, model: nn.Module | None) -> nn.Module:
+        """Resolve an explicit model argument or fall back for standalone test callers."""
+        target = self.model if model is None else model
+        if target is None:
+            raise RuntimeError("No model is available on the trainer")
+        return target
+
+    def _require_optimizer(self, optimizer: torch.optim.Optimizer | None) -> torch.optim.Optimizer:
+        """Resolve an explicit optimizer argument or fall back for standalone test callers."""
+        target = self.optimizer if optimizer is None else optimizer
+        if target is None:
+            raise RuntimeError("No optimizer is available on the trainer")
+        return target
 
     # ═══════════════════════════════════════════════
     # Public interface
@@ -1053,7 +1094,8 @@ class TorchTrainer(ABC):
     def _ensure_engine(self) -> TorchEngine:
         """Create the trainer's single TorchEngine from the initialized distributed context."""
         if self.engine is None:
-            assert self.ctx is not None
+            if self.ctx is None:
+                raise RuntimeError("DistributedContext must be initialized before creating TorchEngine")
             self.engine = TorchEngine(
                 self.training_args,
                 device=self.ctx.device,
@@ -1062,15 +1104,17 @@ class TorchTrainer(ABC):
                 context=self.ctx,
                 use_gradient_scaling=False,
             )
-            self.engine.completed_steps = self._completed_steps
+            self.engine.completed_steps = self._staged_completed_steps
         return self.engine
 
     def _ensure_engine_bound(self) -> TorchEngine:
         """Ensure step-by-step callers have bound model, optimizer, and scheduler onto the engine."""
         engine = self._ensure_engine()
         if engine.model is None:
-            assert self._model is not None and self._optimizer is not None
-            engine.bind_training_state(self._model, self._optimizer, self._lr_scheduler)
+            if self._staged_model is None or self._staged_optimizer is None:
+                raise RuntimeError("Model and optimizer must be configured before binding TorchEngine")
+            engine.bind_training_state(self._staged_model, self._staged_optimizer, self._staged_lr_scheduler)
+            self._clear_staged_state()
         return engine
 
     def _setup(self) -> None:
@@ -1119,7 +1163,7 @@ class TorchTrainer(ABC):
             end_msg="model built in {elapsed}",
         ):
             raw_model = self._build_model()
-            self._model = raw_model
+            self.model = raw_model
 
         # 6. Pretrained weights / Resume (before wrapping)
         latest_path: str | None = None
@@ -1153,8 +1197,8 @@ class TorchTrainer(ABC):
         else:
             logger.info("No pretrained weights or resume checkpoint found. Using random initialization.")
 
-        raw_model = self._apply_lora_before_wrap(self._model)
-        self._model = raw_model
+        raw_model = self._apply_lora_before_wrap(raw_model)
+        self.model = raw_model
         self._freeze_modules(training_args.freeze_modules)
 
         # 7 & 8. Unified model preparation, optimizer, scheduler, and DeepSpeed wrapping via TorchEngine.setup().
@@ -1167,30 +1211,22 @@ class TorchTrainer(ABC):
                 end_msg="done in {elapsed}",
             ):
                 wrapped = self._wrap_model_for_training(unwrapped)
-                self._model = wrapped
+                self.model = wrapped
                 return wrapped
 
         def create_optimizer(prepared: nn.Module) -> torch.optim.Optimizer:
-            self._model = prepared
             with log_stage("optimizer", start_msg="building optimizer", end_msg="optimizer built in {elapsed}"):
-                optimizer = self._build_optimizer(prepared)
-                self._optimizer = optimizer
-                return optimizer
-
-        def create_scheduler(optimizer: torch.optim.Optimizer) -> torch.optim.lr_scheduler.LRScheduler:
-            self._optimizer = optimizer
-            scheduler = self._build_scheduler(optimizer)
-            self._lr_scheduler = scheduler
-            return scheduler
+                return self._build_optimizer(prepared)
 
         engine.setup(
             raw_model,
             prepare_model_fn=prepare_wrapped_model,
             build_optimizer_fn=create_optimizer,
-            build_scheduler_fn=create_scheduler,
+            build_scheduler_fn=self._build_scheduler,
             manage_runtime=False,
             deepspeed_manages_scheduler=True,
         )
+        self._clear_staged_state()
 
         # 9. Resume optimizer/scheduler/RNG state after wrapping + optimizer creation.
         if training_args.resume and latest_path:
@@ -1489,10 +1525,10 @@ class TorchTrainer(ABC):
 
     def _wrap_model_for_training(self, model: nn.Module | None = None) -> nn.Module:
         """Prepare the model through TorchEngine before optimizer construction."""
-        target = self.model if model is None else model
-        assert target is not None
-        wrapped = self._ensure_engine().prepare_model(target)
-        self._model = wrapped
+        standalone = model is None
+        wrapped = self._ensure_engine().prepare_model(self._require_model(model))
+        if standalone:
+            self.model = wrapped
         return wrapped
 
     def _captured_train_step(self) -> Callable[[], tuple[dict[str, float], float]] | None:
@@ -1679,7 +1715,7 @@ class TorchTrainer(ABC):
             # Retain the trained module reference on the trainer for post-train inspection
             # while closing and marking the engine unavailable for further mutations.
             if self.engine.model is not None and not is_deepspeed_engine(self.engine.model):
-                self._model = self.engine.model
+                self._staged_model = self.engine.model
             self.engine.close()
         self.ctx.destroy()
 

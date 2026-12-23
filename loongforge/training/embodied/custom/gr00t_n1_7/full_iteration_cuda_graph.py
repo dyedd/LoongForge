@@ -21,7 +21,7 @@ from loongforge.models.embodied.gr00t_n1_7.modules.cuda_graph_flash_attention im
     maybe_install_graph_safe_fa2_patches,
     prime_graph_safe_fa2_buffers,
 )
-from loongforge.engines.torch.utils.runtime import resolve_dtype
+from loongforge.engines.torch.utils.runtime import parse_dtype_from_str
 logger = logging.getLogger(__name__)
 
 
@@ -568,7 +568,7 @@ class GrootN1d7FullIterationCudaGraphRunner:
         # runtime buffer lookup.
         dtype = getattr(self.trainer, "_compute_dtype", None)
         if dtype is None:
-            dtype = resolve_dtype(self.training_args.dtype)
+            dtype = parse_dtype_from_str(self.training_args.dtype)
         from loongforge.models.embodied.gr00t_n1_7.modules.cuda_graph_flash_attention import (
             _get_fa2_buffers,
         )
@@ -924,7 +924,7 @@ class GrootN1d7FullIterationCudaGraphRunner:
             return nullcontext()
         dtype = getattr(self.trainer, "_compute_dtype", None)
         if dtype is None:
-            dtype = resolve_dtype(self.training_args.dtype)
+            dtype = parse_dtype_from_str(self.training_args.dtype)
             self.trainer._compute_dtype = dtype
         return torch.autocast("cuda", dtype=dtype)
 

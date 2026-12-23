@@ -104,9 +104,15 @@ def convert_linear_for_fp8(
     )
 
 
-def resolve_fp8_forward_ctx(training_args, fp8_group=None):
-    """Return the backend's forward context; TorchAO needs no outer context."""
-    if not getattr(training_args, "fp8", False):
+def fp8_forward_context(
+    training_args: TrainingArgs | None,
+    fp8_group: object = None,
+) -> AbstractContextManager[None]:
+    """Return the backend FP8 forward context, or a no-op when FP8 is disabled.
+
+    The TorchAO branch needs no outer context and returns a null context.
+    """
+    if training_args is None or not getattr(training_args, "fp8", False):
         return nullcontext()
     if training_args.fp8_backend == "torchao":
         return nullcontext()
@@ -117,14 +123,7 @@ def resolve_fp8_forward_ctx(training_args, fp8_group=None):
             training_args,
             fp8_group=fp8_group,
         )
-    raise ValueError(f"Unknown FP8 backend {training_args.fp8_backend!r}.")
-
-
-def fp8_forward_context(args: TrainingArgs | None) -> AbstractContextManager[None]:
-    """Return the FP8 forward context, or a no-op when FP8 is disabled.
-
-    The TorchAO branch needs no outer context and returns a null context.
-    """
-    if args is None or not args.fp8:
-        return nullcontext()
-    return resolve_fp8_forward_ctx(args)
+    raise ValueError(
+        f"Unknown FP8 backend {training_args.fp8_backend!r}; "
+        f"expected one of {', '.join(FP8_BACKEND_CHOICES)}."
+    )

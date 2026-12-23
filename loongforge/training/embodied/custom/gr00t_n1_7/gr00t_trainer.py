@@ -318,12 +318,10 @@ class GrootN1d7Trainer(FinetuneTrainer):
         super()._on_train_begin()
         # The full module tree is intentionally omitted to keep startup logs compact.
 
-    def _wrap_model_for_training(self, model: nn.Module | None = None) -> nn.Module:
+    def _wrap_model_for_training(self, model: nn.Module) -> nn.Module:
         """Wrap the model, installing the CUDA graph runner when enabled."""
         runner_type = _select_cuda_graph_runner_type(self)
         if runner_type is GrootN1d7FullIterationCudaGraphRunner:
-            target = self.model if model is None else model
-            assert target is not None
             default_stream = torch.cuda.current_stream(self.ctx.device)
             backbone_pipeline = True
             graph_priority = _full_iteration_graph_stream_priority(backbone_pipeline)
@@ -333,8 +331,8 @@ class GrootN1d7Trainer(FinetuneTrainer):
             )
             graph_stream.wait_stream(default_stream)
             with torch.cuda.stream(graph_stream):
-                wrapped = self._ensure_engine().prepare_model(target)
-            self._model = wrapped
+                wrapped = self._ensure_engine().prepare_model(model)
+            self.model = wrapped
             if _ddp_bucket_alignment_enabled(self.training_args):
                 _arm_static_graph_bucket_warmup(wrapped)
             default_stream.wait_stream(graph_stream)
@@ -353,13 +351,11 @@ class GrootN1d7Trainer(FinetuneTrainer):
 
         return super()._wrap_model_for_training(model)
 
-    def _build_optimizer(self, model: nn.Module | None = None):
+    def _build_optimizer(self, model: nn.Module):
         """Keep eager on reference AdamW; graph owns its capturable path."""
-        target = self.model if model is None else model
-        assert target is not None
         if self._full_iteration_graph_stream is None:
             return build_groot_optimizer(
-                target,
+                model,
                 self.training_args,
                 capturable=False,
             )
@@ -367,7 +363,7 @@ class GrootN1d7Trainer(FinetuneTrainer):
         self._full_iteration_graph_stream.wait_stream(default_stream)
         with torch.cuda.stream(self._full_iteration_graph_stream):
             optimizer = build_groot_optimizer(
-                target,
+                model,
                 self.training_args,
             )
         default_stream.wait_stream(self._full_iteration_graph_stream)

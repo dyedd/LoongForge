@@ -27,7 +27,7 @@ from .backend import (
     FP8_BACKEND_CHOICES,
     apply_fp8_linear_conversion,
     convert_linear_for_fp8,
-    resolve_fp8_forward_ctx,
+    fp8_forward_context,
 )
 from .selection import FP8_GEMM_ALIGNMENT
 from .te_fp8 import (
@@ -43,9 +43,9 @@ __all__ = [
     "apply_fp8_linear_conversion",
     "convert_linear_for_fp8",
     "convert_linear_to_te",
+    "fp8_forward_context",
     "get_default_fp8_targets",
     "resolve_fp8_autocast_ctx",
-    "resolve_fp8_forward_ctx",
     "resolve_fp8_targets",
     "te_checkpoint_fn",
 ]

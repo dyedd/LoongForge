@@ -9,9 +9,12 @@ import copy
 import json
 import os
 import socket
+import subprocess
+import sys
 from datetime import timedelta
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 import torch.multiprocessing as multiprocessing
@@ -945,3 +948,132 @@ def test_fsdp2_two_rank_encode_rl_prompt_incremental_cache_no_deadlock(tmp_path:
         join=True,
         start_method="spawn",
     )
+
+
+def test_agibot_recipe_resolves_without_init_checkpoint_env_when_safetensors_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Checkpoint-supplied paths are excluded before resolving recipe env interpolations."""
+    monkeypatch.setenv("WAN21_CKPT_DIR", "/wan21")
+    monkeypatch.delenv("DREAMZERO_AGIBOT_CKPT_DIR", raising=False)
+    recipe_path = Path(get_config_path("dreamzero_agibot_wan21_14b"))
+    with pytest.raises(ValueError, match="DREAMZERO_AGIBOT_CKPT_DIR"):
+        resolve_recipe_model_dict(recipe_path, {})
+    resolved = resolve_recipe_model_dict(
+        recipe_path,
+        {
+            "dit_init_checkpoint_path": "/checkpoint",
+            "action_state_init_checkpoint_path": "/checkpoint",
+            "dit_pretrained_path": "",
+        },
+    )
+    assert resolved["model_type"] == "dreamzero"
+    assert "dit_init_checkpoint_path" not in resolved
+
+
+def test_dreamzero_eval_factory_imports_without_torchdata() -> None:
+    """DreamZero evaluation factories must stay decoupled from training data dependencies."""
+    script = """
+import importlib
+import sys
+
+class _BlockTorchdata:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "torchdata" or fullname.startswith("torchdata."):
+            raise ModuleNotFoundError("No module named 'torchdata'")
+        return None
+
+sys.meta_path.insert(0, _BlockTorchdata())
+factory_mod = importlib.import_module("loongforge.evaluation.embodied.factories.dreamzero_factory")
+robodojo_mod = importlib.import_module("loongforge.evaluation.embodied.factories.dreamzero_robodojo")
+assert factory_mod.DreamZeroModelFactory is not None
+assert robodojo_mod.DreamZeroRoboDojoEvalModel is not None
+assert "loongforge.data.embodied.dreamzero.builder" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
+
+
+def test_dreamzero_eval_mode_switch_predict_action_then_chunk() -> None:
+    """Calling predict_action_chunk after predict_action always returns a full fresh horizon."""
+    from loongforge.evaluation.embodied.factories.dreamzero_factory import (
+        DreamZeroLiberoEvalModel,
+        _Q99Stats,
+    )
+    from loongforge.evaluation.embodied.factories.dreamzero_robodojo import (
+        AGIBOT_ACTION_KEYS,
+        AGIBOT_STATE_KEYS,
+        AgibotQ99,
+        DreamZeroRoboDojoEvalModel,
+    )
+
+    class _CountingPredictor:
+        def __init__(self, horizon: int, width: int) -> None:
+            self.horizon: int = horizon
+            self.width: int = width
+            self.calls: int = 0
+            self.model: nn.Module = nn.Identity()
+
+        def reset(self) -> None:
+            return None
+
+        def predict(self, **kwargs: object) -> np.ndarray:
+            del kwargs
+            self.calls += 1
+            base = np.full((self.horizon, self.width), float(self.calls) * 0.1, dtype=np.float32)
+            return base
+
+    libero_predictor = _CountingPredictor(horizon=4, width=7)
+    libero_stats_state = _Q99Stats(np.full(8, -1.0, dtype=np.float32), np.full(8, 1.0, dtype=np.float32))
+    libero_stats_action = _Q99Stats(np.full(7, -1.0, dtype=np.float32), np.full(7, 1.0, dtype=np.float32))
+    libero_eval = DreamZeroLiberoEvalModel(
+        infer_model=libero_predictor,
+        state_stats=libero_stats_state,
+        action_stats=libero_stats_action,
+        num_frames=5,
+        action_horizon=4,
+        action_dim=7,
+        max_state_dim=16,
+        binarize_gripper=False,
+    )
+    ext = np.zeros((16, 16, 3), dtype=np.uint8)
+    wrist = np.zeros((16, 16, 3), dtype=np.uint8)
+    state8 = np.zeros(8, dtype=np.float32)
+
+    step1 = libero_eval.predict_action([ext, wrist], ["pick bowl"], state=state8, episode_id="ep1")
+    assert step1.shape == (1, 7)
+    assert libero_predictor.calls == 1
+    chunk = libero_eval.predict_action_chunk([ext, wrist], ["pick bowl"], state=state8, episode_id="ep1")
+    assert chunk.shape == (4, 7)
+    assert libero_predictor.calls == 2
+    step2 = libero_eval.predict_action([ext, wrist], ["pick bowl"], state=state8, episode_id="ep1")
+    assert step2.shape == (1, 7)
+    assert libero_predictor.calls == 3
+
+    action_width = sum(dim for _, dim in AGIBOT_ACTION_KEYS)
+    agibot_stats = AgibotQ99(
+        {
+            "state": {name: {"q01": [-1.0] * dim, "q99": [1.0] * dim} for name, dim in AGIBOT_STATE_KEYS},
+            "action": {name: {"q01": [-1.0] * dim, "q99": [1.0] * dim} for name, dim in AGIBOT_ACTION_KEYS},
+        }
+    )
+    robodojo_predictor = _CountingPredictor(horizon=6, width=action_width)
+    robodojo_eval = DreamZeroRoboDojoEvalModel(
+        infer_model=robodojo_predictor,
+        stats=agibot_stats,
+        negative_prompt="",
+        action_horizon=6,
+        video_history=2,
+        max_state_dim=32,
+    )
+    views3 = [np.zeros((480, 640, 3), dtype=np.uint8) for _ in range(3)]
+    state14 = np.zeros(14, dtype=np.float32)
+
+    rd_step1 = robodojo_eval.predict_action(views3, ["pack box"], state=state14, episode_id="ep2")
+    assert rd_step1.shape == (1, 14)
+    assert robodojo_predictor.calls == 1
+    rd_chunk = robodojo_eval.predict_action_chunk(views3, ["pack box"], state=state14, episode_id="ep2")
+    assert rd_chunk.shape == (6, 14)
+    assert robodojo_predictor.calls == 2
+    rd_step2 = robodojo_eval.predict_action(views3, ["pack box"], state=state14, episode_id="ep2")
+    assert rd_step2.shape == (1, 14)
+    assert robodojo_predictor.calls == 3

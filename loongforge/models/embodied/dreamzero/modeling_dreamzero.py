@@ -44,7 +44,7 @@ from loongforge.models.embodied.rl.interface import (
     TensorBatch,
 )
 
-from .model_configuration_dreamzero import DreamZeroConfig
+from .model_configuration_dreamzero import DREAMZERO_RUNTIME_EMBODIMENT_ID, DreamZeroConfig
 from .modules.action_head_tf import WANPolicyHead, WANPolicyHeadConfig
 from .modules.causal_wan_model import CausalWanAttentionBlock
 from .precomputed_cache import build_precomputed_cache_config
@@ -68,7 +68,6 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-_DREAMZERO_RUNTIME_EMBODIMENT_ID = 0
 CHECKPOINT_GEOMETRY_FIELDS: frozenset[str] = frozenset(
     {
         "action_horizon",
@@ -299,24 +298,24 @@ class DreamZeroPolicy(RLPolicyMixin, PreTrainedPolicy):
         recipe_path = Path(config.recipe_path) if config.recipe_path is not None else None
         overrides: dict[str, ConfigValue] = dict(config.model_options)
         has_safetensors = _has_checkpoint_safetensors(config.checkpoint_path)
-        excluded_from_recipe = dict(overrides)
-        if has_safetensors and "dit_pretrained_path" not in excluded_from_recipe:
-            excluded_from_recipe["dit_pretrained_path"] = ""
+        checkpoint_overrides: dict[str, ConfigValue] = {}
+        if has_safetensors:
+            if "dit_init_checkpoint_path" not in overrides:
+                checkpoint_overrides["dit_init_checkpoint_path"] = str(config.checkpoint_path)
+            if "action_state_init_checkpoint_path" not in overrides:
+                checkpoint_overrides["action_state_init_checkpoint_path"] = str(config.checkpoint_path)
+            if "dit_pretrained_path" not in overrides:
+                checkpoint_overrides["dit_pretrained_path"] = ""
+
+        excluded_from_recipe: dict[str, ConfigValue] = {**checkpoint_overrides, **overrides}
         recipe_options = resolve_recipe_model_dict(recipe_path, excluded_from_recipe)
         geometry_options = extract_checkpoint_geometry(config.checkpoint_path)
 
         combined: dict[str, ConfigValue] = {}
         combined.update(geometry_options)
         combined.update(recipe_options)
+        combined.update(checkpoint_overrides)
         combined.update(overrides)
-
-        if has_safetensors:
-            if "dit_init_checkpoint_path" not in overrides:
-                combined["dit_init_checkpoint_path"] = str(config.checkpoint_path)
-            if "action_state_init_checkpoint_path" not in overrides:
-                combined["action_state_init_checkpoint_path"] = str(config.checkpoint_path)
-            if "dit_pretrained_path" not in overrides:
-                combined["dit_pretrained_path"] = ""
 
         # External RL callers compile transformer blocks via compile_block_types.
         combined["compile_causal_attention"] = False
@@ -439,7 +438,7 @@ class DreamZeroPolicy(RLPolicyMixin, PreTrainedPolicy):
         else:
             embodiment_id = torch.full(
                 (state.shape[0],),
-                _DREAMZERO_RUNTIME_EMBODIMENT_ID,
+                DREAMZERO_RUNTIME_EMBODIMENT_ID,
                 device=device,
                 dtype=torch.long,
             )

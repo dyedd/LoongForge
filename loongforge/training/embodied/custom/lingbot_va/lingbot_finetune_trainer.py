@@ -83,7 +83,7 @@ class LingBotFinetuneTrainer(FinetuneTrainer):
         self._lingbot_loss_guard_records = []
         super().__init__(training_args, model_cfg, data_cfg)
 
-    def _wrap_model_for_training(self, model: torch.nn.Module | None = None) -> torch.nn.Module:
+    def _wrap_model_for_training(self, model: torch.nn.Module) -> torch.nn.Module:
         if self.training_args.distributed_strategy != "fsdp":
             raise RuntimeError(
                 "LingBot native nested FSDP2 requires embodied FSDP strategy"
@@ -92,15 +92,11 @@ class LingBotFinetuneTrainer(FinetuneTrainer):
             wrap_lingbot_torch_nested_fsdp2,
         )
 
-        target = self.model if model is None else model
-        assert target is not None
-        wrapped = wrap_lingbot_torch_nested_fsdp2(
-            target, self.training_args, self.ctx
+        return wrap_lingbot_torch_nested_fsdp2(
+            model, self.training_args, self.ctx
         )
-        self._model = wrapped
-        return wrapped
 
-    def _build_optimizer(self, model: torch.nn.Module | None = None):
+    def _build_optimizer(self, model: torch.nn.Module):
         if self.training_args.distributed_strategy != "fsdp":
             raise RuntimeError(
                 "LingBot native nested FSDP2 requires embodied FSDP strategy"
@@ -111,21 +107,19 @@ class LingBotFinetuneTrainer(FinetuneTrainer):
             register_lingbot_post_step_reshard,
         )
 
-        target = self.model if model is None else model
-        assert target is not None
-        apply_lingbot_fsdp2_tuning(target)
-        optimizer = super()._build_optimizer(target)
+        apply_lingbot_fsdp2_tuning(model)
+        optimizer = super()._build_optimizer(model)
         if feature_enabled("LINGBOT_FSDP_RESHARD"):
             reshard_module_count = sum(
                 1
-                for module in target.modules()
+                for module in model.modules()
                 if hasattr(module, "set_reshard_after_backward")
             )
             reshard_mode = "framework-default"
         else:
             self._lingbot_post_step_reshard_hook, reshard_module_count = (
                 register_lingbot_post_step_reshard(
-                    target,
+                    model,
                     optimizer,
                 )
             )

@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,7 @@ import torch
 from omegaconf import OmegaConf
 from torch import nn
 
+from loongforge.engines.torch.runner import TorchEngine, TorchTrainer
 from loongforge.models.catalog import get_config_path
 from loongforge.models.embodied.registry import MODEL_REGISTRY, build_rl_model, resolve_model_recipe
 from loongforge.models.embodied.rl.interface import (
@@ -22,6 +25,7 @@ from loongforge.models.embodied.rl.interface import (
     RLModelConfig,
     RLPolicyMixin,
 )
+from loongforge.training.torch_args import TrainingArgs
 
 
 @pytest.mark.parametrize("tensor_kind", ["parameter", "buffer"])
@@ -118,3 +122,114 @@ def test_standalone_model_recipe_retains_structured_configuration(version: str) 
     assert rebuilt.state_history_length == 2
     assert rebuilt.diffusion_model_cfg["num_layers"] == 2
     assert rebuilt.diffusion_model_cfg["output_dim"] == 1024
+
+
+def test_optimizer_and_gr00t_package_exports_resolve_cleanly() -> None:
+    """Package-level exports resolve to callable APIs without dead module references."""
+    optimizer_pkg = importlib.import_module("loongforge.engines.torch.optimizer")
+    for export_name in optimizer_pkg.__all__:
+        exported = getattr(optimizer_pkg, export_name)
+        assert callable(exported), f"{export_name} must be callable, got {type(exported)!r}"
+        assert not inspect.ismodule(exported), f"{export_name} was shadowed by a submodule"
+
+    for package_name, removed_name in (
+        ("loongforge.models.embodied.gr00t_n1_6", "Gr00tN1d6RLHooks"),
+        ("loongforge.models.embodied.gr00t_n1_7", "Gr00tN1d7RLHooks"),
+    ):
+        package = importlib.import_module(package_name)
+        assert removed_name not in package.__all__
+        for export_name in package.__all__:
+            assert getattr(package, export_name) is not None
+
+
+def test_torch_trainer_properties_stay_consistent_after_engine_bind() -> None:
+    """After TorchEngine binds state, trainer getters and setters operate on engine state."""
+
+    class _MinimalTrainer(TorchTrainer):
+        def _build_model(self) -> nn.Module:
+            return nn.Linear(2, 2)
+
+        def _build_dataloaders(self) -> dict[str, torch.utils.data.DataLoader]:
+            return {}
+
+        def _train_forward(self, batch: object) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            raise NotImplementedError
+
+        def _forward_backward(self) -> dict[str, float]:
+            return {}
+
+        def _backward_loss(
+            self,
+            loss: torch.Tensor,
+            log_loss_dict: dict[str, torch.Tensor],
+            log_dict: dict[str, float],
+            grad_accum: int,
+        ) -> None:
+            raise NotImplementedError
+
+        def _build_optimizer(self, model: nn.Module | None = None) -> torch.optim.Optimizer:
+            return self._ensure_engine().build_optimizer(self._require_model(model))
+
+        def _build_scheduler(
+            self, optimizer: torch.optim.Optimizer | None = None
+        ) -> torch.optim.lr_scheduler.LRScheduler:
+            return self._ensure_engine().build_scheduler(self._require_optimizer(optimizer))
+
+        def _clip_gradients(self, max_norm: float) -> float:
+            return 0.0
+
+        def _clean_nan_gradients(self) -> None:
+            return None
+
+        def _load_pretrained(self, path: str) -> None:
+            return None
+
+        def _handle_resume(self, path: str, step: int, epoch: int) -> None:
+            return None
+
+        def _freeze_modules(self, freeze_str: str) -> None:
+            return None
+
+        def _save_checkpoint(self) -> str | None:
+            return None
+
+        def _init_data_iterator(self, name: str) -> None:
+            return None
+
+        def _advance_epoch(self, name: str) -> None:
+            return None
+
+        def _fetch_batch(self, dl_name: str) -> object:
+            raise NotImplementedError
+
+    args = TrainingArgs(dtype="fp32", distributed_strategy="ddp", lr_decay_style="constant")
+    engine = TorchEngine(args, device=torch.device("cpu"), rank=0, world_size=1, timeout=timedelta(seconds=30))
+    try:
+        trainer = _MinimalTrainer(args, None, None)
+        trainer.engine = engine
+        trainer.ctx = engine.context
+        initial_model = nn.Linear(2, 2)
+        engine.setup(initial_model)
+        trainer._clear_staged_state()
+
+        assert trainer.model is engine.model
+        assert trainer.optimizer is engine.optimizer
+        assert trainer.lr_scheduler is engine.scheduler
+        assert trainer._staged_model is None
+        assert trainer._staged_optimizer is None
+        assert trainer._staged_lr_scheduler is None
+
+        replacement_model = nn.Linear(2, 2)
+        replacement_optimizer = torch.optim.SGD(replacement_model.parameters(), lr=0.01)
+        replacement_scheduler = torch.optim.lr_scheduler.ConstantLR(replacement_optimizer, factor=1.0)
+        trainer.model = replacement_model
+        trainer.optimizer = replacement_optimizer
+        trainer.lr_scheduler = replacement_scheduler
+        trainer.completed_steps = 7
+
+        assert trainer.model is replacement_model and engine.model is replacement_model
+        assert trainer.optimizer is replacement_optimizer and engine.optimizer is replacement_optimizer
+        assert trainer.lr_scheduler is replacement_scheduler and engine.scheduler is replacement_scheduler
+        assert trainer.completed_steps == 7 and engine.completed_steps == 7
+    finally:
+        engine.close()

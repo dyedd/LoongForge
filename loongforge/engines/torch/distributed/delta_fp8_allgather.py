@@ -20,6 +20,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import _get_device_handle
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp._fully_shard import _fsdp_collectives as _collectives
 from torch.distributed.fsdp._fully_shard import _fsdp_param_group as _param_group
 from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
@@ -27,6 +28,8 @@ from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
     DefaultAllGather,
 )
 from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
+from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
+from torch.distributed.fsdp._fully_shard._fsdp_state import FSDPState
 from torch.distributed.fsdp._fully_shard._fsdp_common import _from_local_no_grad
 
 from .delta_fp8_comm import (
@@ -52,7 +55,7 @@ _ORIGINAL_FOREACH_ALL_GATHER_COPY_OUT = None
 _ORIGINAL_FREE_UNSHARDED_PARAM = None
 _ORIGINAL_INIT_UNSHARDED_PARAM = None
 _STATES: dict[int, "_GroupState"] = {}
-_SCRATCH_STATES: dict[tuple[str, int | None, int], "_ScratchState"] = {}
+_SCRATCH_STATES: dict[tuple[str, int | None, int] | tuple[str, int | None, int, int], "_ScratchState"] = {}
 _ALIASED_RESULTS: dict[int, "_GroupState"] = {}
 _GROUP_CONFIGS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _MODEL_SCOPED = False
@@ -225,8 +228,10 @@ def _scratch_key(stream, device):
     return (device.type, device.index, int(stream_id))
 
 
-def _scratch_for(stream, shard_numel, world_size, num_blocks, device):
+def _scratch_for(stream, shard_numel, world_size, num_blocks, device, *, owner: FSDPParam | None = None):
     key = _scratch_key(stream, device)
+    if owner is not None:
+        key = (*key, id(owner))
     scratch = _SCRATCH_STATES.get(key)
     if scratch is None or scratch.stream is not stream:
         scratch = _ScratchState(stream)
@@ -429,9 +434,9 @@ def _delta_init_unsharded_param(fsdp_param):
         fsdp_param._contiguous_orig_stride,
         storage_offset=output.storage_offset(),
     )
-    if fsdp_param._unsharded_dtensor_spec is not None:
+    if fsdp_param.is_dtensor:
         unsharded_tensor = _from_local_no_grad(
-            unsharded_tensor, fsdp_param._unsharded_dtensor_spec
+            unsharded_tensor, fsdp_param._tp_spec
         )
     fsdp_param._unsharded_param = nn.Parameter(
         unsharded_tensor,
@@ -586,6 +591,7 @@ def _delta_foreach_all_gather(
                 world_size,
                 state.num_blocks,
                 device,
+                owner=fsdp_params[0],
             )
             if state.block_metadata is not None:
                 quantize_delta_param_major_into(
@@ -734,6 +740,19 @@ def install_delta_fp8_allgather(
     )
 
 
+def _collect_fsdp_param_groups(state: FSDPState) -> tuple[FSDPParamGroup, ...]:
+    """Return the state's parameter groups, using an empty tuple when no group is available."""
+    param_groups = getattr(state, "_fsdp_param_groups", None)
+    if param_groups:
+        return tuple(param_groups)
+    else:
+        param_group = getattr(state, "_fsdp_param_group", None)
+        if param_group is None:
+            return ()
+        else:
+            return (param_group,)
+
+
 def register_delta_fp8_allgather(
     model,
     *,
@@ -756,9 +775,11 @@ def register_delta_fp8_allgather(
         if id(state) in seen_states:
             continue
         seen_states.add(id(state))
-        for param_group in state._fsdp_param_groups:
+        for param_group in _collect_fsdp_param_groups(state):
             if param_group.fsdp_params:
                 param_groups.append(param_group)
+            else:
+                pass
     if not param_groups:
         raise RuntimeError(
             "Cannot enable Delta-FP8 AllGather: model has no FSDP parameter groups"
@@ -796,6 +817,38 @@ def register_delta_fp8_allgather(
         reprime_interval,
     )
     return registered
+
+
+def release_delta_fp8_cache(model: nn.Module, *, unregister: bool = False) -> None:
+    """Release this model's reference, alias and scratch buffers before reprime."""
+    parameter_owners: set[int] = set()
+    seen_states: set[int] = set()
+    for module in model.modules():
+        if not isinstance(module, FSDPModule):
+            continue
+        state = module._get_fsdp_state()
+        if id(state) in seen_states:
+            continue
+        seen_states.add(id(state))
+        module.reshard()
+        for parameter_group in _collect_fsdp_param_groups(state):
+            if not parameter_group.fsdp_params:
+                continue
+            owner = parameter_group.fsdp_params[0]
+            parameter_owners.add(id(owner))
+            reference_state = _STATES.pop(id(owner), None)
+            if reference_state is not None:
+                _ALIASED_RESULTS.pop(id(reference_state.reference), None)
+                for parameter in reference_state.fsdp_params:
+                    parameter._delta_fp8_persistent_reference = False
+                    parameter.__dict__.pop("_unsharded_param", None)
+                    parameter.all_gather_outputs = []
+                    parameter._unsharded_inner_tensors = []
+            if unregister:
+                _GROUP_CONFIGS.pop(owner, None)
+    for scratch_key in tuple(_SCRATCH_STATES):
+        if len(scratch_key) == 4 and scratch_key[3] in parameter_owners:
+            _SCRATCH_STATES.pop(scratch_key)
 
 
 def uninstall_delta_fp8_allgather() -> None:

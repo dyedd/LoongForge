@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from functools import partial
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -15,6 +16,21 @@ from ..utils import unwrap_checkpoint_module
 from .context import FSDPWrapContext
 from .inspection import group_numel_by_dtype
 from .mixed_dtype import isolate_minority_dtypes
+from .prefetch import configure_prefetch
+from .units import resolve_wrap_runs
+
+if TYPE_CHECKING:
+    from loongforge.training.torch_args import TrainingArgs
+
+
+def shard_model_units(model: nn.Module, context: FSDPWrapContext, training_args: TrainingArgs) -> None:
+    """Shard children before their parents and schedule prefetch in execution order."""
+    runs = resolve_wrap_runs(model, training_args, context.ignored_params)
+    for run in sorted(runs, key=lambda run: run.depth, reverse=True):
+        for unit in run.units:
+            fully_shard_unit(unit, context)
+    fully_shard_unit([model], context)
+    configure_prefetch(runs, training_args)
 
 
 def fully_shard_unit(unit: list[nn.Module], wrap_ctx: FSDPWrapContext) -> None:
@@ -71,11 +87,12 @@ def fully_shard_unit(unit: list[nn.Module], wrap_ctx: FSDPWrapContext) -> None:
     fully_shard(unit, **kwargs)
 
 
-def resolve_reshard_policy(module: nn.Module, wrap_ctx: FSDPWrapContext):
+def resolve_reshard_policy(module: nn.Module, wrap_ctx: FSDPWrapContext) -> bool | int | None:
     """Determine the reshard_after_forward value for a module.
 
-    Priority: per-class override > default. Returns None if neither is set, which
-    leaves FSDP2's own default (reshard after forward) in place.
+    Priority: per-class override > default. An override of None revokes the
+    class entry, so the default applies. Returns None if the resolved value is
+    None, which leaves FSDP2's own default (reshard after forward) in place.
 
     The root group needs no special case: FSDP2 clears its ``post_forward_mesh_info``
     during lazy init, so whatever is passed here is discarded and the root always
@@ -97,6 +114,8 @@ def resolve_reshard_policy(module: nn.Module, wrap_ctx: FSDPWrapContext):
         ``None`` means "pass nothing" so FSDP2's own default applies.
     """
     cls_name = unwrap_checkpoint_module(module).__class__.__name__
-    if cls_name in wrap_ctx.reshard_overrides:
-        return wrap_ctx.reshard_overrides[cls_name]
-    return wrap_ctx.reshard_default
+    override = wrap_ctx.reshard_overrides.get(cls_name)
+    if override is None:
+        return wrap_ctx.reshard_default
+    else:
+        return override

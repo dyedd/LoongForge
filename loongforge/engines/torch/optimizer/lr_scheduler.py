@@ -3,10 +3,12 @@
 
 """Per-module LR groups + scheduler factory."""
 
+from __future__ import annotations
+
 import logging
 import math
-from collections.abc import Iterable
-from typing import Dict, List
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING
 
 import torch.nn as nn
 
@@ -14,6 +16,10 @@ from loongforge.engines.torch.distributed.utils import is_rank_zero, unwrap_mode
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, LinearLR, SequentialLR
 from loongforge.engines.torch.optimizer.custom_lr_scheduler import LambdaLinearScheduler
 from transformers import get_scheduler
+
+if TYPE_CHECKING:
+    from loongforge.engines.torch.optimizer.optimizer import OptimizerParamGroup
+    from loongforge.training.torch_args import TrainingArgs
 
 logger = logging.getLogger(__name__)
 
@@ -95,12 +101,12 @@ def _weight_decay_grouping_predicate(model: nn.Module, training_args):
 
 
 def _append_param_group(
-    groups: List[Dict],
+    groups: list[OptimizerParamGroup],
     named_params: list[tuple[str, nn.Parameter]],
     *,
     lr: float,
     name: str,
-    no_decay,
+    no_decay: Callable[[str, nn.Parameter], bool] | None,
     weight_decay: float,
 ) -> None:
     if not named_params:
@@ -138,7 +144,7 @@ def _append_param_group(
         )
 
 
-def _log_model_lr(model: nn.Module, max_depth: int = 3, groups: List[Dict] = None) -> None:
+def _log_model_lr(model: nn.Module, max_depth: int = 3, groups: list[OptimizerParamGroup] | None = None) -> None:
     """Log named submodules with trainable parameter counts, and optionally their LR assignment.
 
     When ``groups`` is provided, each module row also shows the lr value assigned to
@@ -212,7 +218,9 @@ def _parse_lr_group(lr_group_str: str) -> list[tuple[str, float]]:
     return result
 
 
-def build_param_groups(model: nn.Module, training_args) -> List[Dict]:
+def build_param_groups(
+    model: nn.Module, training_args: TrainingArgs, *, fallback_lr: Callable[[str], float] | None = None
+) -> list[OptimizerParamGroup]:
     """Build optimizer param groups with per-module LR from CLI training_args.
 
     LR assignment priority (highest to lowest):
@@ -222,7 +230,7 @@ def build_param_groups(model: nn.Module, training_args) -> List[Dict]:
          broader ancestor paths.
          Example: ``model.paligemma_with_expert.gemma_expert=1e-4,
                    model.paligemma_with_expert=1e-5``
-      2. ``--lr-base``  — fallback for all remaining trainable parameters.
+      2. ``fallback_lr(name)`` or ``--lr-base`` for remaining trainable parameters.
 
     Parameters are never double-counted: once a parameter is assigned to a
     group it is excluded from all subsequent groups.
@@ -283,11 +291,17 @@ def build_param_groups(model: nn.Module, training_args) -> List[Dict]:
         and id(param) not in used_ids
         and id(param) not in frozen_ids
     ]
-    if other:
+    remaining: dict[float, list[tuple[str, nn.Parameter]]] = {}
+    if fallback_lr is None:
+        remaining[base_lr] = other
+    else:
+        for name, parameter in other:
+            remaining.setdefault(fallback_lr(name), []).append((name, parameter))
+    for rate, parameters in remaining.items():
         _append_param_group(
             groups,
-            other,
-            lr=base_lr,
+            parameters,
+            lr=rate,
             name="base",
             no_decay=no_decay,
             weight_decay=training_args.weight_decay,

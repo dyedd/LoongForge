@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
+from torch.utils.hooks import RemovableHandle
 
 # Shared with the parameter publisher. Both paths must bucket and probe a plan
 # the same way, so the overlap switch can only change when a collective is
@@ -152,6 +153,7 @@ class GradientReducer:
         self.pool = BufferPool()
         self._buckets: list[GradientReduceBucket] = []
         self._bucket_by_name: dict[str, GradientReduceBucket] = {}
+        self._hooks: list[RemovableHandle] = []
         self._next = 0
         self._inflight: list[GradientReduceBucket] = []
         self._inflight_bytes = 0
@@ -228,9 +230,16 @@ class GradientReducer:
         for record in self._plan.records:
             if record.name not in self._bucket_by_name:
                 continue
-            record.compute.register_post_accumulate_grad_hook(
+            hook = record.compute.register_post_accumulate_grad_hook(
                 lambda _parameter, name=record.name: self._on_gradient_ready(name)
             )
+            self._hooks.append(hook)
+
+    def close(self) -> None:
+        for hook in self._hooks:
+            hook.remove()
+        self._hooks.clear()
+        self.clear_pending()
 
     def _assert_plan_matches_ranks(self):
         """Refuse to run a plan the ranks do not agree on."""

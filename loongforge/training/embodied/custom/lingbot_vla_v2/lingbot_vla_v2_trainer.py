@@ -57,8 +57,10 @@ class LingbotVlaV2Trainer(FinetuneTrainer):
     def _build_parameter_policy(self) -> LingbotVlaV2ParameterPolicy:
         return LingbotVlaV2ParameterPolicy(self.model_cfg)
 
-    def _prepare_module(self) -> torch.nn.Module:
-        module = self.model.policy.to(self.ctx.device)
+    def _prepare_module(self, model: torch.nn.Module | None = None) -> torch.nn.Module:
+        target = self.model if model is None else model
+        assert target is not None
+        module = target.policy.to(self.ctx.device)
         if self.model_cfg.gradient_checkpointing and hasattr(
             module, "gradient_checkpointing_enable"
         ):
@@ -101,17 +103,7 @@ class LingbotVlaV2Trainer(FinetuneTrainer):
         finally:
             self._in_train_step = False
 
-    def _clip_gradients(self, max_norm: float) -> float:
-        norm = super()._clip_gradients(max_norm)
-        self._after_grad_norm()
-        return norm
-
-    def _compute_grad_norm(self) -> float:
-        norm = super()._compute_grad_norm()
-        self._after_grad_norm()
-        return norm
-
-    def _after_grad_norm(self):
+    def _after_grad_norm(self, grad_norm: float) -> None:
         # The muon + adamw + parameter_sync region is mostly NCCL, so its tensor
         # cores sit idle. Fill it with the next step's teachers.
         self._start_next_step_teachers()
@@ -152,9 +144,12 @@ class LingbotVlaV2Trainer(FinetuneTrainer):
         )
         return self.model(batch)
 
+    def _on_train_exception(self) -> None:
+        self._teacher_for_batch = None
+        self._shut_down_lookahead()
+
     def _finalize(self):
         self._teacher_for_batch = None
-        self._batch_enricher.close()
         # The final checkpoint is written inside ``super()._finalize()``, so the
         # look-ahead bookkeeping has to stay intact until it has been saved.
         try:

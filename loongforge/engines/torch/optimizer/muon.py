@@ -135,7 +135,7 @@ class DistributedMuon(Optimizer):
 
     def __init__(
         self,
-        params: Iterable[torch.nn.Parameter],
+        params: Iterable[torch.nn.Parameter] | Iterable[dict[str, object]],
         lr: float = 1e-3,
         weight_decay: float = 0.1,
         momentum: float = 0.95,

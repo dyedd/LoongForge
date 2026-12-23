@@ -3,21 +3,33 @@
 
 """Optimizer construction."""
 
+from __future__ import annotations
+
 import logging
 from collections.abc import MutableMapping
+from typing import TYPE_CHECKING, TypedDict
 
 import torch
 import torch.nn as nn
 from torch.distributed.optim import ZeroRedundancyOptimizer
+from typing_extensions import NotRequired
+
 from loongforge.engines.torch.distributed.utils import is_rank_zero, unwrap_model
 from loongforge.engines.torch.optimizer.lr_scheduler import build_param_groups
-from loongforge.engines.torch.optimizer.dmuon import build_dmuon_optimizer
-from loongforge.engines.torch.optimizer.muon_builder import build_muon_optimizer_from_args, muon_route
+from loongforge.engines.torch.optimizer.dmuon import DMuonOptimizerAdapter, build_dmuon_optimizer
+from loongforge.engines.torch.optimizer.muon import DistributedMuon
+from loongforge.engines.torch.optimizer.muon_builder import CombinedOptimizer, build_muon_optimizer_from_args, muon_route
+from loongforge.engines.torch.optimizer.tensor_wise_optimizer.tensor_wise_optimizer import TensorWiseOptimizer
 
-try:
-    from transformer_engine.pytorch.optimizers import FusedAdam as _TEFusedAdam
-except ImportError:
-    _TEFusedAdam = None
+if TYPE_CHECKING:
+    from loongforge.training.torch_args import TrainingArgs
+
+_TEFusedAdam = None
+if torch.cuda.is_available():
+    try:
+        from transformer_engine.pytorch.optimizers import FusedAdam as _TEFusedAdam
+    except ImportError:
+        _TEFusedAdam = None
 
 try:
     from apex.optimizers import FusedAdam as _ApexFusedAdam
@@ -40,6 +52,24 @@ OPTIMIZER_REGISTRY = {
     "Adam": torch.optim.Adam,
     "SGD": torch.optim.SGD,
 }
+
+
+class OptimizerParamGroup(TypedDict):
+    """Host-owned parameters and their optimizer options."""
+
+    params: list[nn.Parameter]
+    lr: NotRequired[float]
+    weight_decay: NotRequired[float]
+    betas: NotRequired[tuple[float, float]]
+    eps: NotRequired[float]
+    name: NotRequired[str]
+    momentum: NotRequired[float]
+
+
+OptimizerStateValue = (
+    torch.Tensor | str | int | float | bool | None
+    | list["OptimizerStateValue"] | tuple["OptimizerStateValue", ...] | dict[str, "OptimizerStateValue"]
+)
 
 
 class _MultiDtypeZeroOptimizer(torch.optim.Optimizer):
@@ -169,7 +199,11 @@ class _FP32MasterOptimizerAdapter(torch.optim.Optimizer):
 
     def _refresh_public_optimizer_state(self):
         """Refresh Optimizer-like public attributes from the wrapped optimizer."""
-        self.param_groups = self._optimizer.param_groups
+        master_to_model = {master: model for model, master in self._owned_pairs}
+        self.param_groups = [
+            {**group, "params": [master_to_model[parameter] for parameter in group["params"]]}
+            for group in self._optimizer.param_groups
+        ]
         self.defaults = dict(self._optimizer.defaults)
         self.state = _FP32MasterStateProxy(self._optimizer.state, self._model_to_master)
 
@@ -180,7 +214,6 @@ class _FP32MasterOptimizerAdapter(torch.optim.Optimizer):
                 if set_to_none:
                     param.grad = None
                 else:
-                    param.grad.detach_()
                     param.grad.zero_()
             if master.grad is not None:
                 if set_to_none:
@@ -189,6 +222,11 @@ class _FP32MasterOptimizerAdapter(torch.optim.Optimizer):
                     master.grad.detach_()
                     master.grad.zero_()
         self._optimizer.zero_grad(set_to_none=set_to_none)
+
+    def sync_master_group_options(self) -> None:
+        """Copy scheduler and host group options to the master optimizer."""
+        for model_group, master_group in zip(self.param_groups, self._optimizer.param_groups):
+            master_group.update({name: value for name, value in model_group.items() if name != "params"})
 
     def step(self, closure=None):
         """Apply one optimizer step after copying model gradients to FP32 master weights."""
@@ -205,6 +243,7 @@ class _FP32MasterOptimizerAdapter(torch.optim.Optimizer):
                 master.grad = torch.empty_like(master)
             master.grad.copy_(param.grad.detach().to(dtype=master.dtype))
 
+        self.sync_master_group_options()
         result = self._optimizer.step()
         with torch.no_grad():
             for param, master in self._owned_pairs:
@@ -213,12 +252,14 @@ class _FP32MasterOptimizerAdapter(torch.optim.Optimizer):
 
     def add_param_group(self, param_group):
         """Add a new parameter group, mirrored into the fp32 master optimizer."""
+        self.sync_master_group_options()
         master_group = self._make_master_group(param_group)
         self._optimizer.add_param_group(master_group)
         self._refresh_public_optimizer_state()
 
     def state_dict(self):
         """Return the underlying fp32 master optimizer's state dict."""
+        self.sync_master_group_options()
         return self._optimizer.state_dict()
 
     def load_state_dict(self, state_dict):
@@ -228,6 +269,7 @@ class _FP32MasterOptimizerAdapter(torch.optim.Optimizer):
 
     def local_checkpoint_state_dict(self):
         """Return rank-local optimizer state, including fp32 master weights."""
+        self.sync_master_group_options()
         return {
             "optimizer": self._optimizer.state_dict(),
             "master_params": [
@@ -260,7 +302,7 @@ def _make_fp32_master_optimizer_class(optimizer_cls):
     """Build a local optimizer class for ZeroRedundancyOptimizer."""
 
     class _FP32MasterOptimizer(_FP32MasterOptimizerAdapter):
-        _base_optimizer_cls = optimizer_cls
+        _base_optimizer_cls = staticmethod(optimizer_cls)
 
     name = getattr(optimizer_cls, "__name__", optimizer_cls.__class__.__name__)
     _FP32MasterOptimizer.__name__ = f"FP32Master{name}"
@@ -300,7 +342,57 @@ def _build_plain_muon_optimizer(model: nn.Module, training_args) -> torch.optim.
     return build_muon_optimizer_from_args(muon_parameters, adamw_parameters, training_args)
 
 
-def build_optimizer(model: nn.Module, training_args) -> torch.optim.Optimizer:
+def _build_grouped_muon(
+    model: nn.Module, groups: list[OptimizerParamGroup], args: TrainingArgs, use_fp32_master_weights: bool
+) -> torch.optim.Optimizer:
+    names = {parameter: name for name, parameter in model.named_parameters()}
+    muon_groups: list[OptimizerParamGroup] = []
+    adamw_groups: list[OptimizerParamGroup] = []
+    for group in groups:
+        matrices: list[nn.Parameter] = []
+        fallback: list[nn.Parameter] = []
+        for parameter in group["params"]:
+            if muon_route(names[parameter], parameter) == "muon":
+                matrices.append(parameter)
+            else:
+                fallback.append(parameter)
+        if matrices or args.use_tensor_wise_optimizer:
+            options = group.copy()
+            options.pop("betas", None)
+            options.pop("eps", None)
+            options["params"] = matrices
+            muon_groups.append(options)
+        if fallback or args.use_tensor_wise_optimizer:
+            adamw_groups.append({**group, "params": fallback})
+
+    def create_optimizer(routed_groups: list[OptimizerParamGroup]) -> CombinedOptimizer:
+        optimizers: list[torch.optim.Optimizer] = []
+        if muon_groups:
+            optimizers.append(DistributedMuon(
+                [dict(group) for group in routed_groups[:len(muon_groups)]], lr=args.lr_base, weight_decay=args.weight_decay,
+                momentum=args.muon_momentum, nesterov=args.muon_nesterov, ns_steps=args.muon_ns_steps,
+                adjust_lr_fn=args.muon_adjust_lr_fn,
+            ))
+        if adamw_groups:
+            optimizers.append(torch.optim.AdamW(
+                [dict(group) for group in routed_groups[len(muon_groups):]], lr=args.lr_base, weight_decay=args.weight_decay,
+                betas=(args.adam_beta1, args.adam_beta2), eps=args.adam_eps, foreach=True,
+            ))
+        return CombinedOptimizer(optimizers)
+
+    routed = muon_groups + adamw_groups
+    if use_fp32_master_weights:
+        return _make_fp32_master_optimizer_class(create_optimizer)(routed)
+    return create_optimizer(routed)
+
+
+def build_optimizer(
+    model: nn.Module,
+    training_args: TrainingArgs,
+    *,
+    param_groups: list[OptimizerParamGroup] | None = None,
+    use_fp32_master_weights: bool = False,
+) -> torch.optim.Optimizer:
     """Build the training optimizer.
 
     - Build per-module LR parameter groups via ``build_param_groups``.
@@ -313,12 +405,20 @@ def build_optimizer(model: nn.Module, training_args) -> torch.optim.Optimizer:
 
     optimizer_name = training_args.optimizer
     if optimizer_name.lower() == "muon":
+        if param_groups is not None:
+            return _build_grouped_muon(model, param_groups, training_args, use_fp32_master_weights)
+        if use_fp32_master_weights:
+            raise ValueError("Muon requires explicit groups for FP32 masters")
         return _build_plain_muon_optimizer(model, training_args)
     if optimizer_name.lower() == "dmuon":
-        groups = build_param_groups(model, training_args) if training_args.lr_group else None
+        if use_fp32_master_weights:
+            raise ValueError("DMuon owns its master weights")
+        groups = param_groups
+        if groups is None and training_args.lr_group:
+            groups = build_param_groups(model, training_args)
         return build_dmuon_optimizer(model, training_args, param_groups=groups)
 
-    groups = build_param_groups(model, training_args)
+    groups = build_param_groups(model, training_args) if param_groups is None else param_groups
     if optimizer_name not in OPTIMIZER_REGISTRY:
         supported = ", ".join(OPTIMIZER_REGISTRY)
         raise ValueError(f"Unknown optimizer '{training_args.optimizer}'. Supported optimizers: {supported}.")
@@ -366,7 +466,7 @@ def build_optimizer(model: nn.Module, training_args) -> torch.optim.Optimizer:
     if use_zero:
         strategy = training_args.distributed_strategy
         parameters_as_bucket_view = training_args.zero_parameters_as_bucket_view
-        zero_master_dtype = training_args.zero_master_param_dtype
+        zero_master_dtype = "fp32" if use_fp32_master_weights else training_args.zero_master_param_dtype
         if strategy == "ddp":
             if zero_master_dtype == "fp32":
                 logger.info("Using ZeroRedundancyOptimizer (ZeRO Stage-1) with fp32 master params")
@@ -428,6 +528,8 @@ def build_optimizer(model: nn.Module, training_args) -> torch.optim.Optimizer:
     elif training_args.zero_master_param_dtype != "none":
         logger.warning("--zero-master-param-dtype ignored: --zero-optimizer is not set.")
 
+    if use_fp32_master_weights:
+        optimizer_cls = _make_fp32_master_optimizer_class(optimizer_cls)
     optimizer = optimizer_cls(groups, **kwargs)
     return optimizer
 
@@ -472,3 +574,74 @@ def _split_param_groups_by_dtype(groups: list[dict]) -> dict[torch.dtype, list[d
         for dtype, params in params_by_dtype.items():
             dtype_groups.setdefault(dtype, []).append({**base_group, "params": params})
     return dtype_groups
+
+
+def move_optimizer_state(optimizer: torch.optim.Optimizer, device: torch.device) -> None:
+    """Move optimizer tensors and owned FP32 masters while retaining parameter identities."""
+    if isinstance(optimizer, CombinedOptimizer):
+        for child in optimizer.optimizers:
+            move_optimizer_state(child, device)
+        return
+    if isinstance(optimizer, TensorWiseOptimizer):
+        for master in optimizer.master.values():
+            master.data = master.to(device)
+            if master.grad is not None:
+                master.grad = master.grad.to(device)
+        move_optimizer_state(optimizer.optim, device)
+        return
+    if isinstance(optimizer, _MultiDtypeZeroOptimizer):
+        for child in optimizer._optimizers:
+            move_optimizer_state(child, device)
+        optimizer._refresh_public_optimizer_state()
+        return
+    if isinstance(optimizer, ZeroRedundancyOptimizer):
+        move_optimizer_state(optimizer.optim, device)
+        return
+    if isinstance(optimizer, DMuonOptimizerAdapter):
+        move_optimizer_state(optimizer._optimizer, device)
+        optimizer._refresh_public_optimizer_state()
+        return
+    if isinstance(optimizer, _FP32MasterOptimizerAdapter):
+        optimizer.sync_master_group_options()
+        for _, master in optimizer._owned_pairs:
+            master.data = master.to(device)
+            if master.grad is not None:
+                master.grad = master.grad.to(device)
+        move_optimizer_state(optimizer._optimizer, device)
+        optimizer._refresh_public_optimizer_state()
+        return
+    for parameter, parameter_state in tuple(optimizer.state.items()):
+        optimizer.state[parameter] = move_optimizer_value(parameter_state, device)
+
+
+def move_optimizer_value(value: OptimizerStateValue, device: torch.device) -> OptimizerStateValue:
+    """Move tensors inside an optimizer state container."""
+    if isinstance(value, torch.Tensor):
+        return value.to(device)
+    if isinstance(value, dict):
+        return {name: move_optimizer_value(child, device) for name, child in value.items()}
+    if isinstance(value, list):
+        return [move_optimizer_value(child, device) for child in value]
+    if isinstance(value, tuple):
+        return tuple(move_optimizer_value(child, device) for child in value)
+    return value
+
+
+def synchronize_optimizer_master_weights(optimizer: torch.optim.Optimizer) -> None:
+    """Copy externally loaded model weights to the optimizer's owned FP32 masters."""
+    if isinstance(optimizer, TensorWiseOptimizer):
+        with torch.no_grad():
+            for name, master in optimizer.master.items():
+                master.copy_(optimizer.module.get_parameter(name))
+    elif isinstance(optimizer, CombinedOptimizer):
+        for child in optimizer.optimizers:
+            synchronize_optimizer_master_weights(child)
+    elif isinstance(optimizer, _MultiDtypeZeroOptimizer):
+        for child in optimizer._optimizers:
+            synchronize_optimizer_master_weights(child)
+    elif isinstance(optimizer, ZeroRedundancyOptimizer):
+        synchronize_optimizer_master_weights(optimizer.optim)
+    elif isinstance(optimizer, _FP32MasterOptimizerAdapter):
+        with torch.no_grad():
+            for parameter, master in optimizer._owned_pairs:
+                master.copy_(parameter.detach().to(device=master.device, dtype=master.dtype))

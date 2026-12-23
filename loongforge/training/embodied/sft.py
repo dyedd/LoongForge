@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import inspect
 import logging
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable
+from pathlib import Path
 from typing import Dict, Tuple
 
 import torch
@@ -16,20 +16,15 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from loongforge.data.embodied import build_dataloader
-from loongforge.engines.torch.base_trainer import BaseTrainer
-from loongforge.engines.torch.distributed.activation_checkpointing import (
-    apply_activation_checkpointing,
-)
 from loongforge.engines.torch.distributed.checkpoint import (
     detect_checkpoint_format,
     is_lora_adapter_checkpoint,
     load_pretrained,
     read_adapter_meta,
-    save_checkpoint,
 )
-from loongforge.engines.torch.distributed.utils import is_mixed_param_dtype, unwrap_model
+from loongforge.engines.torch.distributed.parallel import prepare_tensor_wise_module
+from loongforge.engines.torch.distributed.utils import freeze_modules, unwrap_model
 from loongforge.engines.torch.optimizer.clip_gradients import clean_nan_gradients, clip_gradients
-from loongforge.engines.torch.optimizer.lr_scheduler import build_scheduler
 from loongforge.engines.torch.optimizer.muon_builder import (
     DEFAULT_MUON_NDIMS,
     build_muon_optimizer_from_args,
@@ -43,7 +38,7 @@ from loongforge.engines.torch.optimizer.tensor_wise_optimizer.tensor_wise_optimi
     CollectiveConfig,
     TensorWiseOptimizer,
 )
-from loongforge.engines.torch.utils.runtime import resolve_dtype
+from loongforge.engines.torch.runner import TorchTrainer
 from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine
 from loongforge.models.embodied import build_model
 from loongforge.training import TrainingPhase
@@ -60,7 +55,7 @@ logger = logging.getLogger(__name__)
 @register_model_trainer(
     EmbodiedModelFamilies.names(), TrainingPhase.SFT, engine=TrainingEngine.TORCH
 )
-class FinetuneTrainer(BaseTrainer):
+class FinetuneTrainer(TorchTrainer):
     """Train from the vla dataloader with model hooks and optional TensorWise optimization."""
 
     _tensor_wise: TensorWiseOptimizer | None = None
@@ -88,22 +83,14 @@ class FinetuneTrainer(BaseTrainer):
         backward; ``log_loss_dict`` carries extra scalars used only for
         printing/reporting.
         """
-        dtype = getattr(self, "_compute_dtype", None)
-        if dtype is None:
-            dtype = resolve_dtype(self.training_args.dtype)
-            self._compute_dtype = dtype
-
         fwd_kwargs = self._select_forward_kwargs(
             iteration=self.completed_steps,
         )
 
-        autocast_ctx = (
-            nullcontext()
-            if self._cfg_bool("disable_train_autocast", False)
-            else torch.autocast("cuda", dtype=dtype)
-        )
-
-        with self._fp8_forward_ctx(), autocast_ctx:
+        with self._ensure_engine().forward_context(
+            enable_autocast=not self._cfg_bool("disable_train_autocast", False),
+            fp8_context=self._fp8_forward_ctx(),
+        ):
             loss, log_loss_dict = self.model(batch, **fwd_kwargs)
 
         return loss, log_loss_dict
@@ -129,20 +116,13 @@ class FinetuneTrainer(BaseTrainer):
             self._fwd_param_names = {
                 param.name
                 for param in params
-                if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                                  inspect.Parameter.KEYWORD_ONLY)
+                if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
             }
-            self._fwd_accepts_var_kw = any(
-                param.kind is inspect.Parameter.VAR_KEYWORD for param in params
-            )
+            self._fwd_accepts_var_kw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params)
         if self._fwd_accepts_var_kw:
             # **kwargs absorbs whatever is not declared by name.
             return dict(candidates)
-        return {
-            name: value
-            for name, value in candidates.items()
-            if name in self._fwd_param_names
-        }
+        return {name: value for name, value in candidates.items() if name in self._fwd_param_names}
 
     def _forward_backward(self) -> dict:
         """Single-stream gradient-accumulation loop (reuses base timed helpers).
@@ -161,17 +141,16 @@ class FinetuneTrainer(BaseTrainer):
                 self._prepare_model_for_train_step()
                 sync_grads = self._should_sync_grads(micro, grad_accum)
                 # The gate has to cover the forward, not just the backward —
-                # see BaseTrainer._grad_sync_ctx.
+                # see TorchTrainer._grad_sync_ctx.
                 with self._grad_sync_ctx(sync_grads):
                     with st("forward-compute"):
                         loss, log_loss_dict = self._train_forward(batch)
                     self._backward_loss(loss, log_loss_dict, log_dict, grad_accum)
         return log_dict
 
-    def _backward_loss(self, loss: torch.Tensor,
-                       log_loss_dict: Dict[str, torch.Tensor],
-                       log_dict: Dict[str, float],
-                       grad_accum: int) -> None:
+    def _backward_loss(
+        self, loss: torch.Tensor, log_loss_dict: Dict[str, torch.Tensor], log_dict: Dict[str, float], grad_accum: int
+    ) -> None:
         """Scale + spike-guard + backward, accumulating losses into log_dict.
 
         ``loss`` is the single scalar to backpropagate; it is scaled by
@@ -195,12 +174,7 @@ class FinetuneTrainer(BaseTrainer):
                 self._step_loss_spiked = True
                 loss = loss * 0.0
 
-            # DeepSpeed owns partitioned-gradient reduction and BF16 master
-            # gradients; DDP/FSDP use the native autograd path.
-            if self.training_args.distributed_strategy == "deepspeed":
-                self.model.backward(loss, scale_wrt_gas=False)
-            else:
-                loss.backward()
+            self._ensure_engine_bound().backward(loss)
 
         # Print-only losses (summed across micro-steps).
         for key, value in log_loss_dict.items():
@@ -265,13 +239,14 @@ class FinetuneTrainer(BaseTrainer):
     # Infrastructure
     # ═══════════════════════════════════════════════
 
-    def _wrap_model_for_training(self) -> None:
+    def _wrap_model_for_training(self, model: nn.Module | None = None) -> nn.Module:
         if not self.training_args.use_tensor_wise_optimizer:
-            super()._wrap_model_for_training()
-            return
+            return super()._wrap_model_for_training(model)
 
+        target = self.model if model is None else model
+        assert target is not None
         parameter_policy = self._build_parameter_policy()
-        module = self._prepare_module()
+        module = self._prepare_module(target)
         tensor_wise = TensorWiseOptimizer(
             module,
             parameter_policy,
@@ -284,6 +259,8 @@ class FinetuneTrainer(BaseTrainer):
         if self.ctx.is_main:
             self._log_precision_summary(tensor_wise)
         self._after_optimizer_built()
+        self._model = target
+        return target
 
     def _build_parameter_policy(self) -> DefaultParameterPolicy | ParameterClassPolicy:
         """Preserve compute dtype and route eligible matrices to Muon when selected."""
@@ -291,17 +268,11 @@ class FinetuneTrainer(BaseTrainer):
             return DefaultParameterPolicy(muon_ndims=DEFAULT_MUON_NDIMS)
         return DefaultParameterPolicy()
 
-    def _prepare_module(self) -> nn.Module:
+    def _prepare_module(self, model: nn.Module | None = None) -> nn.Module:
         """Prepare the compute replica for TensorWise and preserve mixed parameter dtypes."""
-        training_args = self.training_args
-        apply_activation_checkpointing(
-            self.model,
-            training_args.activation_checkpoint_module_patterns,
-            training_args.activation_checkpoint_skip_modules,
-        )
-        if is_mixed_param_dtype(self.model, trainable_only=False):
-            return self.model.to(device=self.ctx.device)
-        return self.model.to(dtype=resolve_dtype(training_args.dtype), device=self.ctx.device)
+        target = self.model if model is None else model
+        assert target is not None
+        return prepare_tensor_wise_module(target, self.training_args, self.ctx.device)
 
     def _create_inner_optimizer(self, tensor_wise: TensorWiseOptimizer) -> torch.optim.Optimizer:
         """Build the optimizer over the FP32 masters owned by this rank."""
@@ -340,25 +311,18 @@ class FinetuneTrainer(BaseTrainer):
             f"bucket={plan['bucket_mb']:d}MiB"
         )
 
-    def _build_optimizer(self) -> torch.optim.Optimizer:
+    def _build_optimizer(self, model: nn.Module | None = None) -> torch.optim.Optimizer:
         if self._tensor_wise is not None:
             return self._tensor_wise
-        return build_optimizer(self.model, self.training_args)
+        target = self.model if model is None else model
+        assert target is not None
+        return self._ensure_engine().build_optimizer(target)
 
-    def _build_scheduler(self):
+    def _build_scheduler(self, optimizer: torch.optim.Optimizer | None = None):
         """Build LR scheduler."""
-        return build_scheduler(self.optimizer, self.training_args)
-
-    @contextmanager
-    def _grad_sync_ctx(self, sync_grads: bool) -> Iterator[None]:
-        if self._tensor_wise is None:
-            with super()._grad_sync_ctx(sync_grads):
-                yield
-            return
-
-        if sync_grads:
-            self._tensor_wise.prepare_for_backward()
-        yield
+        target_optimizer = self.optimizer if optimizer is None else optimizer
+        assert target_optimizer is not None
+        return self._ensure_engine().build_scheduler(target_optimizer)
 
     def _clip_gradients(self, max_norm: float) -> float:
         """Gradient clipping. Returns the pre-clip global gradient norm."""
@@ -405,9 +369,7 @@ class FinetuneTrainer(BaseTrainer):
         """
         if is_lora_adapter_checkpoint(path):
             if not self.training_args.use_lora:
-                raise ValueError(
-                    "Resuming a LoRA adapter checkpoint requires --use-lora."
-                )
+                raise ValueError("Resuming a LoRA adapter checkpoint requires --use-lora.")
             meta = read_adapter_meta(path) or {}
             base_checkpoint = meta.get("base_checkpoint")
             if base_checkpoint:
@@ -423,16 +385,12 @@ class FinetuneTrainer(BaseTrainer):
                     "adapter weights will load before distributed wrapping."
                 )
             self._lora_resume_adapter_path = path
-            self.completed_steps = step
-            self.current_epoch = epoch
-            self.logger.log_resume(step)
             return
 
         if self.training_args.distributed_strategy == "deepspeed":
             if self.ctx.is_main:
                 logger.info(
-                    "resume: DeepSpeed checkpoint at %s — deferring weight "
-                    "load until after engine initialization.",
+                    "resume: DeepSpeed checkpoint at %s — deferring weight load until after engine initialization.",
                     path,
                 )
         else:
@@ -440,15 +398,11 @@ class FinetuneTrainer(BaseTrainer):
             if fmt == "dcp":
                 if self.ctx.is_main:
                     logger.info(
-                        "resume: detected DCP checkpoint at %s — deferring weight "
-                        "load until after wrap_model.",
+                        "resume: detected DCP checkpoint at %s — deferring weight load until after wrap_model.",
                         path,
                     )
             else:
                 load_pretrained(self.model, path, self.ctx)
-        self.completed_steps = step
-        self.current_epoch = epoch
-        self.logger.log_resume(step)
 
     def _freeze_modules(self, freeze_str: str):
         """Freeze specified modules by dot-path."""
@@ -457,46 +411,21 @@ class FinetuneTrainer(BaseTrainer):
             if callable(freeze_func):
                 freeze_func()
             return
-        for dot_path in [p.strip() for p in freeze_str.split(",") if p.strip()]:
-            current_module = self.model
-            successfully_traversed = []
-            try:
-                for attr_name in dot_path.split("."):
-                    current_module = getattr(current_module, attr_name)
-                    successfully_traversed.append(attr_name)
-                for param in current_module.parameters():
-                    param.requires_grad = False
-                self.logger.log_frozen_module(dot_path)
-            except AttributeError:
-                resolved_prefix = ".".join(successfully_traversed) if successfully_traversed else "<root>"
-                missing_attr = dot_path.split(".")[len(successfully_traversed)]
-                self.logger.log_freeze_not_found(dot_path, resolved_prefix, missing_attr)
+        assert self.model is not None
+        freeze_modules(self.model, freeze_str, logger=self.logger)
 
     def _save_checkpoint(self):
         validate_tensor_wise_checkpoint_args(self.training_args)
-        if self.training_args.distributed_strategy == "deepspeed":
-            from loongforge.engines.torch.distributed.deepspeed import (
-                save_deepspeed_checkpoint,
-            )
-
-            return save_deepspeed_checkpoint(
-                self.model,
-                checkpoint_dir=self.checkpoint_dir,
-                step=self.completed_steps,
-                epoch=self.current_epoch,
-                dataloader_state=self._get_dataloader_state(),
-                ctx=self.ctx,
-            )
-            return
-        save_checkpoint(
-            self.model, self.optimizer, self.lr_scheduler,
-            self.completed_steps, self.checkpoint_dir, self.ctx, self.training_args,
+        return self._ensure_engine_bound().save_checkpoint(
+            Path(self.checkpoint_dir) / f"steps_{self.completed_steps}",
+            step=self.completed_steps,
             epoch=self.current_epoch,
-            dataloader_state=self._get_dataloader_state(),
+            extra_state=self._get_dataloader_state(),
             model_cfg=self.model_cfg,
             data_cfg=self.data_cfg,
+            wait=False,
+            export_deepspeed=False,
         )
-        return None
 
     def _finalize(self) -> None:
         try:
@@ -525,11 +454,7 @@ class FinetuneTrainer(BaseTrainer):
         epoch = self._epochs.get(name, self.current_epoch if name == "vla" else 0)
         sampler = getattr(dl, "sampler", None)
         restored_from_state = name in self._resume_dataloader_state
-        if (
-            sampler is not None
-            and hasattr(sampler, "set_epoch")
-            and not restored_from_state
-        ):
+        if sampler is not None and hasattr(sampler, "set_epoch") and not restored_from_state:
             sampler.set_epoch(epoch)
         self._epochs[name] = epoch
         self._data_iters[name] = iter(dl)

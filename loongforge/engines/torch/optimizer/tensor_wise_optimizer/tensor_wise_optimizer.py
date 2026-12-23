@@ -126,7 +126,10 @@ class CollectiveConfig:
         A model config without that field runs with the ``TensorWiseConfig``
         defaults.
         """
-        cfg = getattr(model_cfg, "tensor_wise", None)
+        return cls.from_config(getattr(model_cfg, "tensor_wise", None))
+
+    @classmethod
+    def from_config(cls, cfg: TensorWiseConfig | None) -> CollectiveConfig:
         if cfg is None:
             cfg = TensorWiseConfig()
         return cls(
@@ -277,7 +280,10 @@ class TensorWiseOptimizer(Optimizer):
             fp8_reprime_interval=self.plan.param_sync_fp8_reprime_interval,
         )
 
-        self.optim = optimizer_factory(self)
+        self.set_inner_optimizer(optimizer_factory(self))
+
+    def set_inner_optimizer(self, optimizer: Optimizer) -> None:
+        self.optim = optimizer
         self.defaults = getattr(self.optim, "defaults", {})
         self._wire_in_step_publish()
 
@@ -333,7 +339,7 @@ class TensorWiseOptimizer(Optimizer):
         Not in a ``finally``: a failed step leaves the half-issued publishes for
         ``close()`` rather than draining them.
         """
-        self._ensure_grads_reduced()
+        self.finish_gradient_reduction()
         self.parameter_synchronizer.begin()
         loss = self.optim.step(closure)
         self.parameter_synchronizer.finish()
@@ -350,7 +356,7 @@ class TensorWiseOptimizer(Optimizer):
     def close(self):
         """Abandon half-issued collectives after a failure, on both paths."""
         self._grads_pending = False
-        self.gradient_reducer.clear_pending()
+        self.gradient_reducer.close()
         self.parameter_synchronizer.clear_pending()
 
     # -- plan passthroughs ------------------------------------------------
@@ -443,7 +449,7 @@ class TensorWiseOptimizer(Optimizer):
         self.gradient_reducer.begin()
         self._grads_pending = True
 
-    def _ensure_grads_reduced(self):
+    def finish_gradient_reduction(self) -> None:
         """Drain the armed reduce once, or reduce serially if overlap is off."""
         if self._grads_pending:
             self._grads_pending = False
@@ -452,7 +458,7 @@ class TensorWiseOptimizer(Optimizer):
     @torch.no_grad()
     def scrub_nan_gradients(self) -> None:
         """Replace non-finite master gradients in place."""
-        self._ensure_grads_reduced()
+        self.finish_gradient_reduction()
         for parameter in self.master.values():
             if parameter.grad is not None:
                 parameter.grad.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
@@ -463,7 +469,7 @@ class TensorWiseOptimizer(Optimizer):
 
         ``max_norm <= 0`` only measures. Collective: every rank must call it.
         """
-        self._ensure_grads_reduced()
+        self.finish_gradient_reduction()
         # Keep the fp64 per-element accumulation. Measured and rejected:
         # ``torch._foreach_norm`` is marginally faster but accumulates in fp32
         # opmath, which perturbs the loss and the grad norm over 20 steps. The

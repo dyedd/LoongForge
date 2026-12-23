@@ -40,12 +40,17 @@ from typing import Any, List, Optional, Union, get_args, get_origin
 
 from omegaconf import DictConfig, OmegaConf
 
+from loongforge.engines.torch.distributed.ddp_utils.ddp_wrap import DDPConfig
+from loongforge.engines.torch.optimizer.tensor_wise_optimizer.config import (
+    validate_tensor_wise_backend_args,
+    validate_tensor_wise_checkpoint_args as validate_tensor_wise_checkpoint_args,
+)
 from loongforge.engines.torch.utils.global_vars import (
     set_data_config,
     set_model_config,
     set_training_args,
 )
-from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine, get_config_path, get_model_spec
+from loongforge.models.catalog import EmbodiedModelFamilies, ModelSpec, TrainingEngine, get_config_path, get_model_spec
 from loongforge.training import TrainingPhase
 from loongforge.training.utils import (
     parse_class_names,
@@ -1391,53 +1396,53 @@ class _DistributedArgs:
         },
     )
     ddp_broadcast_buffers: bool = field(
-        default=True,
+        default=DDPConfig.broadcast_buffers,
         metadata={
             "help": "Broadcast module buffers (e.g. BN stats) from rank 0 each "
                     "forward."
         },
     )
     ddp_init_sync: bool = field(
-        default=True,
+        default=DDPConfig.init_sync,
         metadata={
             "help": "Synchronize parameters and buffers across ranks at "
                     "initialization."
         },
     )
     ddp_bucket_cap_mb: Optional[int] = field(
-        default=None,
+        default=DDPConfig.bucket_cap_mb,
         metadata={"help": "Gradient all-reduce bucket size (MiB) for DDP."},
     )
     ddp_find_unused_parameters: bool = field(
-        default=True,
+        default=DDPConfig.find_unused_parameters,
         metadata={
             "help": "Detect parameters unused in the forward graph (needed for "
                     "conditional branches; adds overhead)."
         },
     )
     ddp_gradient_as_bucket_view: bool = field(
-        default=False,
+        default=DDPConfig.gradient_as_bucket_view,
         metadata={
             "help": "Expose gradients as views into DDP communication buckets to "
                     "save memory."
         },
     )
     ddp_static_graph: bool = field(
-        default=False,
+        default=DDPConfig.static_graph,
         metadata={
             "help": "Assume a static graph across iterations to enable DDP "
                     "optimizations."
         },
     )
     ddp_skip_all_reduce_unused_params: bool = field(
-        default=False,
+        default=DDPConfig.skip_all_reduce_unused_params,
         metadata={
             "help": "Skip the gradient all-reduce for parameters detected as "
                     "unused."
         },
     )
     ddp_bucket_cap_mb_list: Optional[list[int]] = field(
-        default=None,
+        default=DDPConfig.bucket_cap_mb_list,
         metadata={
             "cli_type": parse_optional_int_list,
             "help": "Comma-separated per-bucket sizes (MiB) for fine-grained DDP "
@@ -1445,13 +1450,13 @@ class _DistributedArgs:
         },
     )
     ddp_batched_grad_copy: bool = field(
-        default=False,
+        default=DDPConfig.batched_grad_copy,
         metadata={
             "help": "Batch gradient copies into buckets to reduce kernel launches."
         },
     )
     ddp_comm_hook: Optional[str] = field(
-        default=None,
+        default=DDPConfig.comm_hook,
         metadata={
             "choices": [
                 "allreduce_hook",
@@ -1463,14 +1468,14 @@ class _DistributedArgs:
         },
     )
     ddp_comm_hook_logging: bool = field(
-        default=False,
+        default=DDPConfig.comm_hook_logging,
         metadata={
             "help": "Wrap the DDP comm hook with rank-0 logging of bucket info "
                     "before/after each all-reduce."
         },
     )
     ddp_comm_hook_fp8_block: int = field(
-        default=256,
+        default=DDPConfig.fp8_block,
         metadata={
             "help": "fp8_a2a_allgather_hook only. Elements per fp8 quantization "
                     "block, i.e. per fp32 scale. Must be a power of two in "
@@ -1480,7 +1485,7 @@ class _DistributedArgs:
         },
     )
     ddp_comm_hook_fp8_min_mib: float = field(
-        default=8.0,
+        default=DDPConfig.fp8_min_mib,
         metadata={
             "help": "fp8_a2a_allgather_hook only. Buckets smaller than this fall "
                     "back to plain AllReduce, since two collectives plus four "
@@ -1489,7 +1494,7 @@ class _DistributedArgs:
         },
     )
     ddp_comm_hook_fp8_max_scratch_gb: float = field(
-        default=24.0,
+        default=DDPConfig.fp8_max_scratch_gb,
         metadata={
             "help": "fp8_a2a_allgather_hook only. Total resident comm scratch "
                     "across all buckets, roughly 1.15x each bucket. Buckets that "
@@ -1500,7 +1505,7 @@ class _DistributedArgs:
         },
     )
     ddp_comm_hook_fp8_error_feedback: str = field(
-        default="none",
+        default=DDPConfig.fp8_error_feedback,
         metadata={
             "choices": ["none", "allgather", "both"],
             "help": "fp8_a2a_allgather_hook only. Carry a quantization point's "
@@ -1515,7 +1520,7 @@ class _DistributedArgs:
         },
     )
     ddp_comm_hook_fp8_exempt: str = field(
-        default="1d,embed",
+        default=DDPConfig.fp8_exempt,
         metadata={
             "help": "fp8_a2a_allgather_hook only. Comma list of parameter classes "
                     "kept at the exact fp32 cross-rank mean instead of being fp8 "
@@ -1533,7 +1538,7 @@ class _DistributedArgs:
         },
     )
     dynamo_optimize_ddp: bool = field(
-        default=True,
+        default=DDPConfig.dynamo_optimize_ddp,
         metadata={
             "help": "Set torch._dynamo.config.optimize_ddp. When True, TorchDynamo "
                     "is allowed to optimize across DDP bucket boundaries. Disable "
@@ -1623,18 +1628,6 @@ class TrainingArgs(
             )
 
 
-# TensorWiseOptimizer bypasses the DDP wrapper, so these opt-in settings would be ignored.
-_TENSOR_WISE_INCOMPATIBLE_DDP_ARGS = (
-    "ddp_comm_hook",
-    "ddp_comm_hook_logging",
-    "ddp_bucket_cap_mb",
-    "ddp_bucket_cap_mb_list",
-    "ddp_static_graph",
-    "ddp_gradient_as_bucket_view",
-    "ddp_skip_all_reduce_unused_params",
-    "ddp_batched_grad_copy",
-)
-
 _TENSOR_WISE_UNSUPPORTED_FAMILIES = {
     EmbodiedModelFamilies.GR00T_N1_7.lower(): "GR00T N1.7 builds its own optimizer",
     EmbodiedModelFamilies.LINGBOT_VA: "LingBot-VA requires nested FSDP",
@@ -1671,37 +1664,7 @@ def validate_tensor_wise_args(training_args: TrainingArgs | DictConfig, model_ty
             "The CUDA graph runner manages gradient synchronization. Use --cuda-graph-impl=none."
         )
 
-    if training_args.zero_optimizer:
-        raise ValueError(f"{option} is incompatible with --zero-optimizer.")
-    set_ddp_only = [
-        name for name in _TENSOR_WISE_INCOMPATIBLE_DDP_ARGS
-        if getattr(training_args, name) not in (None, False)
-    ]
-    if set_ddp_only:
-        raise ValueError(
-            f"{option} bypasses the DDP wrapper. Remove: "
-            + ", ".join("--" + name.replace("_", "-") for name in set_ddp_only)
-        )
-    if training_args.fp8:
-        raise ValueError(f"--fp8 is not supported with {option}.")
-    if training_args.init_on_meta:
-        raise ValueError(f"--init-on-meta is not supported with {option}.")
-    if training_args.save_interval:
-        validate_tensor_wise_checkpoint_args(training_args)
-
-
-def validate_tensor_wise_checkpoint_args(training_args: TrainingArgs | DictConfig) -> None:
-    """Require DCP without LoRA when saving rank-local TensorWise training state."""
-    if (
-        training_args.use_tensor_wise_optimizer
-        and training_args.save_training_state
-        and (training_args.use_lora or training_args.save_format != "dcp")
-    ):
-        raise ValueError(
-            "Training-state checkpoints with --use-tensor-wise-optimizer require "
-            "--save-format=dcp and --no-use-lora. Pass "
-            "--no-save-training-state to export weights only."
-        )
+    validate_tensor_wise_backend_args(training_args)
 
 
 def validate_muon_args(training_args):
@@ -2195,6 +2158,20 @@ def _load_config_class(primary_module: str, alternate_module: str, *, model_fami
     return candidates.pop()
 
 
+def load_model_config(spec: ModelSpec, yaml_cfg: DictConfig) -> DictConfig:
+    """Merge the catalog model schema and recipe without initializing a trainer."""
+    if spec.engine != TrainingEngine.TORCH:
+        raise ValueError(f"Model family {spec.model_family!r} does not use Torch config types")
+    package = spec.yaml_file.partition("/")[0]
+    module = f"loongforge.models.embodied.{package}"
+    model_class = _load_config_class(
+        f"{module}.model_configuration_{package}",
+        f"{module}.modeling_configuration_{package}",
+        model_family=spec.model_family,
+    )
+    return OmegaConf.merge(OmegaConf.structured(model_class), yaml_cfg.get("model", {}))
+
+
 def parse_train_args():
     """Parse CLI + YAML into (TrainingArgs, ModelConfig, DataConfig) instances."""
     parser = build_arg_parser()
@@ -2227,13 +2204,7 @@ def parse_train_args():
         raise ValueError(f"Model {model_name!r} does not use Torch config types")
     model_family = model_spec.model_family
     package_name = model_spec.yaml_file.partition("/")[0]
-    model_package = f"loongforge.models.embodied.{package_name}"
     data_package = f"loongforge.data.embodied.{package_name}"
-    model_class = _load_config_class(
-        f"{model_package}.model_configuration_{package_name}",
-        f"{model_package}.modeling_configuration_{package_name}",
-        model_family=model_family,
-    )
     data_class = _load_config_class(
         f"{data_package}.data_configuration_{package_name}",
         f"{data_package}.transforms.data_configuration_{package_name}",
@@ -2241,10 +2212,7 @@ def parse_train_args():
     yaml_cfg = OmegaConf.load(config_path)
 
     # ── 3. ModelConfig / DataConfig: structured schema ← YAML section ──
-    model_dc = OmegaConf.merge(
-        OmegaConf.structured(model_class),
-        yaml_cfg.get("model", {}),
-    )
+    model_dc = load_model_config(model_spec, yaml_cfg)
     data_dc = OmegaConf.merge(
         OmegaConf.structured(data_class),
         yaml_cfg.get("data", {}),
@@ -2290,5 +2258,6 @@ def parse_train_args():
 __all__ = [
     "TrainingArgs",
     "build_arg_parser",
+    "load_model_config",
     "parse_train_args",
 ]

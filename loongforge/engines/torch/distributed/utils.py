@@ -3,12 +3,18 @@
 
 """Distributed model inspection and argument helpers."""
 
+from __future__ import annotations
+
 import inspect
 import os
 from fnmatch import fnmatchcase
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import torch
 import torch.nn as nn
+
+if TYPE_CHECKING:
+    from loongforge.engines.torch.utils.logging import TrainingLogger
 
 
 def is_rank_zero() -> bool:
@@ -91,6 +97,46 @@ def unwrap_checkpoint_module(module: nn.Module) -> nn.Module:
     returned unchanged.
     """
     return getattr(module, "_checkpoint_wrapped_module", module)
+
+
+@runtime_checkable
+class ModelParamDtypePolicy(Protocol):
+    @property
+    def preserve_param_dtype(self) -> bool: ...
+
+
+@runtime_checkable
+class ModelForwardInputDtypePolicy(Protocol):
+    """Declare whether FSDP must preserve the model's authored input dtypes."""
+
+    @property
+    def preserve_forward_input_dtype(self) -> bool: ...
+
+
+def freeze_modules(model: nn.Module, paths: str, *, logger: TrainingLogger | None = None) -> None:
+    """Freeze modules listed by comma-separated dot paths."""
+    for path in filter(None, map(str.strip, paths.split(","))):
+        module = model
+        parts = path.split(".")
+        for index, name in enumerate(parts):
+            child = getattr(module, name, None)
+            if not isinstance(child, nn.Module):
+                if logger is None:
+                    raise ValueError(f"Unknown module to freeze: {path}")
+                logger.log_freeze_not_found(path, ".".join(parts[:index]) or "<root>", name)
+                break
+            module = child
+        else:
+            module.requires_grad_(False)
+            if logger is not None:
+                logger.log_frozen_module(path)
+
+
+def should_preserve_param_dtype(model: nn.Module, *, explicit_dtype: str | None = None) -> bool:
+    # A CPU-built policy can be uniformly FP32 even when its GPU rollout mixes FP32 and BF16.
+    if explicit_dtype is None and isinstance(model, ModelParamDtypePolicy) and model.preserve_param_dtype:
+        return True
+    return is_mixed_param_dtype(model)
 
 
 def is_mixed_param_dtype(module: nn.Module, trainable_only: bool = False) -> bool:

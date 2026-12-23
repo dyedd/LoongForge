@@ -14,10 +14,14 @@ import logging
 import os
 from copy import deepcopy
 from pathlib import Path
+from typing import TYPE_CHECKING, TypeGuard
 
 import torch
 import torch.distributed as dist
 from packaging.version import Version
+
+if TYPE_CHECKING:
+    from deepspeed.runtime.engine import DeepSpeedEngine
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +47,7 @@ def resolve_deepspeed_export_format(training_args) -> str | None:
     return requested
 
 
-def is_deepspeed_engine(model) -> bool:
+def is_deepspeed_engine(model: torch.nn.Module | None) -> TypeGuard[DeepSpeedEngine]:
     """Return whether *model* is a DeepSpeed engine without importing eagerly."""
     return (
         model is not None
@@ -138,6 +142,7 @@ def initialize_deepspeed(
         dist_init_required=False,
     )
     if ctx.is_main:
+        Path(training_args.output_dir).mkdir(parents=True, exist_ok=True)
         with (Path(training_args.output_dir) / "effective_deepspeed.json").open("w", encoding="utf-8") as handle:
             json.dump(engine._config._param_dict, handle, indent=2)
         logger.info(
@@ -165,11 +170,12 @@ def save_deepspeed_checkpoint(
     epoch: int,
     dataloader_state: dict,
     ctx,
+    exact_directory: bool = False,
 ) -> str:
     """Save engine/model/optimizer/scheduler plus exact rank-local state."""
     from loongforge.engines.torch.distributed.checkpoint import capture_rank_rng_state
 
-    path = os.path.join(checkpoint_dir, f"steps_{int(step)}")
+    path = checkpoint_dir if exact_directory else os.path.join(checkpoint_dir, f"steps_{int(step)}")
     state_dir = os.path.join(path, _DEEPSPEED_STATE_DIR)
     if ctx.is_main:
         os.makedirs(state_dir, exist_ok=True)
@@ -260,9 +266,9 @@ def export_deepspeed_checkpoint(
                 clean_state[key] = value.contiguous()
 
             if export_format == "safetensors":
-                from safetensors.torch import save_file
+                from loongforge.engines.torch.distributed.checkpoint import _save_state_dict_safetensors
 
-                save_file(
+                _save_state_dict_safetensors(
                     clean_state,
                     str(temporary_path),
                     metadata={

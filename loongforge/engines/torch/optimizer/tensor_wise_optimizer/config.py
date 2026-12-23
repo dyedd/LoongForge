@@ -20,8 +20,15 @@ Downcasting is per parameter: the parameter policy keeps precision-critical
 parameters in fp32 regardless of these settings.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
-from typing import List
+from typing import TYPE_CHECKING, List
+
+if TYPE_CHECKING:
+    from omegaconf import DictConfig
+
+    from loongforge.training.torch_args import TrainingArgs
 
 # Single source of the defaults; the optimizer, parameter plan and synchronizer import
 # these names instead of repeating the literals.
@@ -84,9 +91,65 @@ class TensorWiseConfig:
     grad_inflight_mb: int = 3072
 
 
+# TensorWiseOptimizer bypasses the DDP wrapper, so these opt-in settings would be ignored.
+TENSOR_WISE_INCOMPATIBLE_DDP_ARGS: tuple[str, ...] = (
+    "ddp_comm_hook",
+    "ddp_comm_hook_logging",
+    "ddp_bucket_cap_mb",
+    "ddp_bucket_cap_mb_list",
+    "ddp_static_graph",
+    "ddp_gradient_as_bucket_view",
+    "ddp_skip_all_reduce_unused_params",
+    "ddp_batched_grad_copy",
+)
+
+
+def validate_tensor_wise_checkpoint_args(training_args: TrainingArgs | DictConfig) -> None:
+    """Require DCP without LoRA when saving rank-local TensorWise training state."""
+    if (
+        training_args.use_tensor_wise_optimizer
+        and training_args.save_training_state
+        and (training_args.use_lora or training_args.save_format != "dcp")
+    ):
+        raise ValueError(
+            "Training-state checkpoints with --use-tensor-wise-optimizer require "
+            "--save-format=dcp and --no-use-lora. Pass "
+            "--no-save-training-state to export weights only."
+        )
+
+
+def validate_tensor_wise_backend_args(training_args: TrainingArgs | DictConfig) -> None:
+    """Reject backend options incompatible with TensorWiseOptimizer."""
+    if not training_args.use_tensor_wise_optimizer:
+        return
+    option = "--use-tensor-wise-optimizer"
+    if training_args.distributed_strategy != "ddp":
+        raise ValueError(f"{option} requires --distributed-strategy=ddp.")
+    if training_args.zero_optimizer:
+        raise ValueError(f"{option} is incompatible with --zero-optimizer.")
+    set_ddp_only = [
+        name for name in TENSOR_WISE_INCOMPATIBLE_DDP_ARGS
+        if getattr(training_args, name) not in (None, False)
+    ]
+    if set_ddp_only:
+        raise ValueError(
+            f"{option} bypasses the DDP wrapper. Remove: "
+            + ", ".join("--" + name.replace("_", "-") for name in set_ddp_only)
+        )
+    if training_args.fp8:
+        raise ValueError(f"--fp8 is not supported with {option}.")
+    if training_args.init_on_meta:
+        raise ValueError(f"--init-on-meta is not supported with {option}.")
+    if training_args.save_interval:
+        validate_tensor_wise_checkpoint_args(training_args)
+
+
 __all__ = [
     "FP8_BLOCK",
     "DEFAULT_GRAD_REDUCE_DTYPE",
     "DEFAULT_PARAM_SYNC_PRECISION",
+    "TENSOR_WISE_INCOMPATIBLE_DDP_ARGS",
     "TensorWiseConfig",
+    "validate_tensor_wise_backend_args",
+    "validate_tensor_wise_checkpoint_args",
 ]

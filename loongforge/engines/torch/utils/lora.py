@@ -3,12 +3,18 @@
 
 """Model-independent LoRA support for embodied training."""
 
+from __future__ import annotations
+
 import logging
 import os
-from typing import Any, Optional
+from copy import deepcopy
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import torch
 import torch.nn as nn
+
+if TYPE_CHECKING:
+    from peft import LoraConfig
 
 logger = logging.getLogger(__name__)
 
@@ -62,9 +68,7 @@ def build_lora_config(training_args, default_targets: Optional[dict[str, Any]]):
     defaults = dict(default_targets or {})
 
     cli_targets = _split_csv(training_args.lora_target_modules)
-    target_modules = (
-        cli_targets if cli_targets is not None else defaults.get("target_modules")
-    )
+    target_modules = cli_targets if cli_targets is not None else defaults.get("target_modules")
     if not target_modules:
         raise ValueError(
             "LoRA is enabled but no target modules were resolved. Define "
@@ -72,22 +76,14 @@ def build_lora_config(training_args, default_targets: Optional[dict[str, Any]]):
         )
 
     cli_modules_to_save = _split_csv(training_args.lora_modules_to_save)
-    modules_to_save = (
-        cli_modules_to_save
-        if cli_modules_to_save is not None
-        else defaults.get("modules_to_save")
-    )
+    modules_to_save = cli_modules_to_save if cli_modules_to_save is not None else defaults.get("modules_to_save")
 
     return peft.LoraConfig(
         r=training_args.lora_r,
         lora_alpha=training_args.lora_alpha,
         lora_dropout=training_args.lora_dropout,
         bias=training_args.lora_bias,
-        target_modules=(
-            target_modules
-            if isinstance(target_modules, str)
-            else list(target_modules)
-        ),
+        target_modules=(target_modules if isinstance(target_modules, str) else list(target_modules)),
         modules_to_save=list(modules_to_save) if modules_to_save else None,
         init_lora_weights=_parse_init_lora_weights(training_args.lora_init),
     )
@@ -99,6 +95,35 @@ def _requires_pretrained_checkpoint(model: nn.Module) -> bool:
     return bool(provider()) if callable(provider) else True
 
 
+def inject_lora_adapter(
+    model: nn.Module,
+    configuration: LoraConfig,
+    *,
+    expected_target_modules: Literal["all-linear"] | None = None,
+) -> nn.Module:
+    """Validate resolved targets and inject an adapter into the existing model root."""
+    from peft.tuners.tuners_utils import _maybe_include_all_linear_layers, check_target_module_exists
+
+    if expected_target_modules is not None:
+        peer_configuration = deepcopy(configuration)
+        peer_configuration.target_modules = expected_target_modules
+        _maybe_include_all_linear_layers(configuration, model)
+        _maybe_include_all_linear_layers(peer_configuration, model)
+        adapter_targets = {name for name, _ in model.named_modules() if check_target_module_exists(configuration, name)}
+        peer_targets = {
+            name for name, _ in model.named_modules() if check_target_module_exists(peer_configuration, name)
+        }
+        if adapter_targets != peer_targets:
+            raise ValueError("Target modules must resolve to the same effective LoRA configuration.")
+    injected_model = _require_peft().inject_adapter_in_model(configuration, model)
+    if injected_model is not model:
+        raise RuntimeError("Owned LoRA must preserve the model root")
+    for parameter in model.parameters():
+        if parameter.requires_grad:
+            parameter.data = parameter.data.to(torch.float32)
+    return model
+
+
 def apply_lora(
     model: nn.Module,
     training_args,
@@ -107,14 +132,8 @@ def apply_lora(
     adapter_path: Optional[str] = None,
 ) -> nn.Module:
     """Freeze the base model and inject PEFT adapters before parallel wrapping."""
-    if (
-        require_base
-        and _requires_pretrained_checkpoint(model)
-        and not training_args.pretrained_checkpoint
-    ):
-        raise ValueError(
-            "LoRA fine-tuning requires --pretrained-checkpoint for this model."
-        )
+    if require_base and _requires_pretrained_checkpoint(model) and not training_args.pretrained_checkpoint:
+        raise ValueError("LoRA fine-tuning requires --pretrained-checkpoint for this model.")
 
     peft = _require_peft()
     if adapter_path is None:
@@ -124,17 +143,12 @@ def apply_lora(
         lora_config.inference_mode = False
 
     model.requires_grad_(False)
-    model = peft.inject_adapter_in_model(lora_config, model)
-
-    for param in model.parameters():
-        if param.requires_grad:
-            param.data = param.data.to(torch.float32)
+    model = inject_lora_adapter(model, lora_config)
 
     trainable = sum(param.numel() for param in model.parameters() if param.requires_grad)
     total = sum(param.numel() for param in model.parameters())
     logger.info(
-        "LoRA injected: r=%d alpha=%d targets=%s modules_to_save=%s; "
-        "trainable=%d/%d (%.4f%%)",
+        "LoRA injected: r=%d alpha=%d targets=%s modules_to_save=%s; trainable=%d/%d (%.4f%%)",
         lora_config.r,
         lora_config.lora_alpha,
         lora_config.target_modules,
@@ -153,10 +167,7 @@ def get_adapter_state_dict(
     """Return a canonical PEFT adapter state dict from distributed model state."""
     from peft.utils.save_and_load import get_peft_model_state_dict
 
-    normalized_state = {
-        key.replace("_checkpoint_wrapped_module.", ""): value
-        for key, value in state_dict.items()
-    }
+    normalized_state = {key.replace("_checkpoint_wrapped_module.", ""): value for key, value in state_dict.items()}
     adapter_state = get_peft_model_state_dict(model, state_dict=normalized_state)
     if not adapter_state:
         raise RuntimeError("PEFT produced an empty adapter state dict")
@@ -185,20 +196,26 @@ def load_adapter_into_model(
     adapter_path: str,
 ) -> nn.Module:
     """Load one standard PEFT adapter into an injected, unwrapped model."""
-    from peft.utils.save_and_load import set_peft_model_state_dict
-    from safetensors.torch import load_file
+    from peft.utils.save_and_load import load_peft_weights, set_peft_model_state_dict
 
     if not os.path.isdir(adapter_path):
         raise ValueError(f"PEFT adapter path must be a directory: {adapter_path}")
     config_path = os.path.join(adapter_path, "adapter_config.json")
     if not os.path.isfile(config_path):
         raise FileNotFoundError(f"Missing PEFT adapter config: {config_path}")
-    weights_path = os.path.join(adapter_path, "adapter_model.safetensors")
-    if not os.path.isfile(weights_path):
-        raise FileNotFoundError(f"Missing PEFT adapter weights: {weights_path}")
-
-    state_dict = load_file(weights_path)
-    expected_state = get_adapter_state_dict(model.state_dict(), model)
+    if not any(
+        os.path.isfile(os.path.join(adapter_path, filename))
+        for filename in ("adapter_model.safetensors", "adapter_model.bin")
+    ):
+        raise FileNotFoundError(f"Missing PEFT adapter weights in {adapter_path}")
+    state_dict = {
+        name.removeprefix(_PEFT_BASE_MODEL_PREFIX): tensor
+        for name, tensor in load_peft_weights(adapter_path, device="cpu").items()
+    }
+    expected_state = {
+        name.removeprefix(_PEFT_BASE_MODEL_PREFIX): tensor
+        for name, tensor in get_adapter_state_dict(model.state_dict(), model).items()
+    }
     missing_keys = set(expected_state).difference(state_dict)
     unexpected_keys = set(state_dict).difference(expected_state)
     if missing_keys or unexpected_keys:
@@ -220,11 +237,7 @@ def load_adapter_into_model(
             f"count={len(mismatched_shapes)} first={list(mismatched_shapes.items())[:5]}"
         )
 
-    injected_state = {
-        key.removeprefix(_PEFT_BASE_MODEL_PREFIX): value
-        for key, value in state_dict.items()
-    }
-    load_result = set_peft_model_state_dict(model, injected_state)
+    load_result = set_peft_model_state_dict(model, state_dict)
     unexpected = getattr(load_result, "unexpected_keys", [])
     if unexpected:
         raise RuntimeError(f"Unexpected PEFT adapter keys: {unexpected[:5]}")
@@ -254,6 +267,7 @@ __all__ = [
     "get_adapter_state_dict",
     "get_default_lora_targets",
     "is_lora_enabled",
+    "inject_lora_adapter",
     "load_adapter_into_model",
     "save_adapter_config",
 ]

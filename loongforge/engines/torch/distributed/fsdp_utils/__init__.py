@@ -15,7 +15,7 @@ these modules in order:
 * ``prefetch``   — prefetch edges along each run
 """
 
-from .builders import build_fsdp_device_mesh, build_ignored_params, build_mp_policy
+from .builders import build_fsdp_device_mesh, build_ignored_params, build_mp_policy, cast_storage_dtype
 from .context import FSDPWrapContext
 from .inspection import (
     find_fsdp_root_module,
@@ -24,8 +24,13 @@ from .inspection import (
     is_valid_fsdp_wrap_target,
     managed_param_numel,
 )
+from ..fp8_utils.backend import fp8_forward_context
 from .prefetch import configure_prefetch
-from .sharding import fully_shard_unit, resolve_reshard_policy
+from .sharding import (
+    fully_shard_unit,
+    resolve_reshard_policy,
+    shard_model_units,
+)
 from .units import FSDPWrapRun, resolve_wrap_runs
 
 __all__ = [
@@ -34,8 +39,10 @@ __all__ = [
     "build_fsdp_device_mesh",
     "build_ignored_params",
     "build_mp_policy",
+    "cast_storage_dtype",
     "configure_prefetch",
     "find_fsdp_root_module",
+    "fp8_forward_context",
     "fully_shard_unit",
     "get_fsdp_root_sharded_params",
     "group_numel_by_dtype",
@@ -43,4 +50,5 @@ __all__ = [
     "managed_param_numel",
     "resolve_reshard_policy",
     "resolve_wrap_runs",
+    "shard_model_units",
 ]

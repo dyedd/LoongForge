@@ -3,12 +3,18 @@
 
 """Backend dispatch for TransformerEngine and TorchAO FP8 training."""
 
+from __future__ import annotations
+
 import logging
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
+from typing import TYPE_CHECKING
 
 import torch.nn as nn
 
 from .targets import resolve_fp8_targets
+
+if TYPE_CHECKING:
+    from loongforge.training.torch_args import TrainingArgs
 
 
 logger = logging.getLogger(__name__)
@@ -112,3 +118,13 @@ def resolve_fp8_forward_ctx(training_args, fp8_group=None):
             fp8_group=fp8_group,
         )
     raise ValueError(f"Unknown FP8 backend {training_args.fp8_backend!r}.")
+
+
+def fp8_forward_context(args: TrainingArgs | None) -> AbstractContextManager[None]:
+    """Return the FP8 forward context, or a no-op when FP8 is disabled.
+
+    The TorchAO branch needs no outer context and returns a null context.
+    """
+    if args is None or not args.fp8:
+        return nullcontext()
+    return resolve_fp8_forward_ctx(args)

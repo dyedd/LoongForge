@@ -23,7 +23,6 @@ import logging
 import torch
 import torch.distributed as dist
 
-from loongforge.engines.torch.distributed.parallel import wrap_model
 from loongforge.engines.torch.utils.runtime import resolve_dtype
 from loongforge.training import TrainingPhase
 from loongforge.training.embodied.sft import FinetuneTrainer
@@ -53,21 +52,22 @@ class GrootN1d6Trainer(FinetuneTrainer):
         super().__init__(training_args, model_cfg, data_cfg)
         self._train_step_runner: GrootN1d6PerMicrobatchCudaGraphRunner | None = None
 
-    def _wrap_model_for_training(self) -> None:
+    def _wrap_model_for_training(self, model: torch.nn.Module | None = None) -> torch.nn.Module:
         """Wrap the model for training, installing a CUDA graph runner when enabled.
 
         When CUDA graph is disabled this delegates to the base implementation
         (standard DDP/FSDP wrapping). When CUDA graph is enabled, this method
-        takes over wrapping: it either calls :func:`wrap_model` (DDP sync inside
-        the graph) or simply moves the model to the training device + dtype and
+        takes over wrapping: it either prepares DDP sync inside the graph via
+        ``TorchEngine`` or moves the model to the training device + dtype and
         broadcasts parameters from rank 0 (when DDP sync is handled outside the
         graph by the runner's manual all-reduce path). Finally it instantiates
         the runner.
         """
         if not GrootN1d6PerMicrobatchCudaGraphRunner.is_enabled(self):
-            super()._wrap_model_for_training()
-            return
+            return super()._wrap_model_for_training(model)
 
+        target = self.model if model is None else model
+        assert target is not None
         training_args = self.training_args
         ctx = self.ctx
         if (
@@ -75,24 +75,26 @@ class GrootN1d6Trainer(FinetuneTrainer):
             and ctx.world_size > 1
             and training_args.cuda_graph_ddp_sync_in_graph
         ):
-            self.model = wrap_model(self.model, training_args, ctx)
+            wrapped = self._ensure_engine().prepare_model(target)
         else:
-            self.model = self.model.to(dtype=resolve_dtype(training_args.dtype), device=ctx.device)
+            wrapped = target.to(dtype=resolve_dtype(training_args.dtype), device=ctx.device)
 
         # When the model is not wrapped by DDP, parameters were not broadcast
         # from rank 0 by the framework — do it manually so every rank starts
         # CUDA graph capture from identical weights.
-        if ctx.is_distributed and ctx.world_size > 1 and not hasattr(self.model, "module"):
+        if ctx.is_distributed and ctx.world_size > 1 and not hasattr(wrapped, "module"):
             with torch.no_grad():
-                for tensor in list(self.model.parameters()) + list(self.model.buffers()):
+                for tensor in list(wrapped.parameters()) + list(wrapped.buffers()):
                     if tensor is not None and tensor.device.type == "cuda":
                         dist.broadcast(tensor, src=0)
 
+        self._model = wrapped
         self._train_step_runner = GrootN1d6PerMicrobatchCudaGraphRunner(self)
         logger.info(
             "Using model-managed train step runner: %s",
             self._train_step_runner.__class__.__name__,
         )
+        return wrapped
 
     def _run_forward_backward_block(self) -> dict:
         """Route the inner forward/backward block through the CUDA graph runner.

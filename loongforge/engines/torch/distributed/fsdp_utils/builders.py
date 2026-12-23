@@ -12,10 +12,37 @@ import torch.nn as nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy
 
+from loongforge.engines.torch.utils.runtime import parse_dtype_from_str
+
 from ..context import DistributedContext
-from ..utils import is_mixed_param_dtype, is_rank_zero, unwrap_checkpoint_module
+from ..utils import (
+    ModelForwardInputDtypePolicy,
+    is_rank_zero,
+    should_preserve_param_dtype,
+    unwrap_checkpoint_module,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def cast_storage_dtype(
+    model: nn.Module,
+    *,
+    original_param_dtype: str | None,
+    compute_dtype: torch.dtype,
+) -> torch.dtype:
+    """Cast the model to its storage dtype unless it preserves parameter dtypes.
+
+    Returns:
+        torch.dtype: The storage dtype this call wrote to the model's parameters.
+        A model that preserves authored parameter dtypes keeps its parameters, and
+        the call returns the compute_dtype argument.
+    """
+    storage_dtype = parse_dtype_from_str(original_param_dtype) if original_param_dtype is not None else compute_dtype
+    if should_preserve_param_dtype(model, explicit_dtype=original_param_dtype):
+        return compute_dtype
+    model.to(dtype=storage_dtype)
+    return storage_dtype
 
 
 def build_mp_policy(training_args, model: nn.Module | None = None) -> MixedPrecisionPolicy:
@@ -28,28 +55,18 @@ def build_mp_policy(training_args, model: nn.Module | None = None) -> MixedPreci
     Args:
         training_args: Supplies ``fsdp_unshard_param_dtype``,
             ``fsdp_reduce_dtype``, ``fsdp_output_dtype`` as dtype strings and
-            ``fsdp_cast_forward_inputs`` as a bool. ``fsdp_original_param_dtype``
-            and ``dtype`` are read only to resolve the all-gather default below.
-        model: Optional model used to detect authored mixed parameter dtypes.
-            When omitted, mixed-dtype detection is skipped and an unset
-            ``--fsdp-unshard-param-dtype`` follows the non-mixed default.
+            ``fsdp_cast_forward_inputs`` as a bool. The training dtype supplies
+            the default all-gather dtype.
+        model: Optional model declaring its parameter and input dtype policies.
 
     Returns:
         Policy consumed by every ``fully_shard`` call in this pass.
 
     Note:
-        An unset ``--fsdp-unshard-param-dtype`` means "do not extra-cast" only
-        for models authored with mixed parameter dtypes. Uniform-dtype models
-        fall back to ``--dtype``, matching the pre-refactor default so
-        all-gather / compute stay on the training dtype (typically bf16) and
-        ``cast_forward_inputs`` still has a target.
-
-        The other fallback is when ``--fsdp-original-param-dtype`` decouples
-        storage from ``--dtype`` (fp32 master weights under bf16 compute):
-        "unset" then also resolves to ``--dtype``. Otherwise the all-gather
-        would hand fp32 parameters to the compute path and the run would
-        silently lose the bf16 compute it asked for, at double the activation
-        bandwidth.
+        An unset ``--fsdp-unshard-param-dtype`` preserves parameter dtypes for
+        mixed-dtype models and models requesting ``preserve_param_dtype``.
+        Other models use ``--dtype`` for compute, including when
+        ``--fsdp-original-param-dtype`` selects FP32 master weights.
 
         Sharded parameter storage is not set here — it is the model's own
         dtype at wrap time. Reductions fall back to FSDP2's own default when
@@ -63,38 +80,36 @@ def build_mp_policy(training_args, model: nn.Module | None = None) -> MixedPreci
         ``False`` while feeding fp32 batches into a bf16 policy is the usual
         source of dtype-mismatch errors deep inside a layer.
     """
-    from loongforge.engines.torch.utils.runtime import parse_dtype_from_str
-
-    authored_mixed_dtype = (
-        is_mixed_param_dtype(model, trainable_only=False) if model is not None else False
-    )
     if training_args.fsdp_unshard_param_dtype is not None:
         unshard_param_dtype = parse_dtype_from_str(training_args.fsdp_unshard_param_dtype)
-    elif authored_mixed_dtype:
-        # Preserve mixed authored dtypes: an extra all-gather cast would force
-        # every group onto one compute dtype.
+    elif model is not None and should_preserve_param_dtype(model):
         unshard_param_dtype = None
     else:
         # Uniform-dtype model, or storage explicitly decoupled from --dtype:
         # "unset" follows --dtype rather than "no cast".
         unshard_param_dtype = parse_dtype_from_str(training_args.dtype)
     reduce_dtype = (
-        parse_dtype_from_str(training_args.fsdp_reduce_dtype)
-        if training_args.fsdp_reduce_dtype is not None else None
+        parse_dtype_from_str(training_args.fsdp_reduce_dtype) if training_args.fsdp_reduce_dtype is not None else None
     )
     output_dtype = (
-        parse_dtype_from_str(training_args.fsdp_output_dtype)
-        if training_args.fsdp_output_dtype is not None else None
+        parse_dtype_from_str(training_args.fsdp_output_dtype) if training_args.fsdp_output_dtype is not None else None
     )
+    preserve_forward_input_dtype = (
+        isinstance(model, ModelForwardInputDtypePolicy) and model.preserve_forward_input_dtype
+    )
+    cast_forward_inputs = training_args.fsdp_cast_forward_inputs and not preserve_forward_input_dtype
     mp_policy = MixedPrecisionPolicy(
         param_dtype=unshard_param_dtype,
         reduce_dtype=reduce_dtype,
         output_dtype=output_dtype,
-        cast_forward_inputs=training_args.fsdp_cast_forward_inputs,
+        cast_forward_inputs=cast_forward_inputs,
     )
     logger.info(
         "FSDP2 runtime: unshard_param_dtype=%s reduce_dtype=%s output_dtype=%s cast_forward_inputs=%s",
-        unshard_param_dtype, reduce_dtype, output_dtype, training_args.fsdp_cast_forward_inputs,
+        unshard_param_dtype,
+        reduce_dtype,
+        output_dtype,
+        cast_forward_inputs,
     )
     return mp_policy
 
@@ -167,8 +182,7 @@ def build_ignored_params(training_args, model: nn.Module, ctx: DistributedContex
     ignored_by_id = {
         id(param): param
         for name, param in named_parameters
-        if param.ndim == 0
-        or any(key in name for key in training_args.fsdp_ignored_param_names)
+        if param.ndim == 0 or any(key in name for key in training_args.fsdp_ignored_param_names)
     }
 
     frozen_class_names = set(training_args.fsdp_ignore_frozen_module_classes or [])
@@ -190,21 +204,16 @@ def build_ignored_params(training_args, model: nn.Module, ctx: DistributedContex
     unmatched_class_names = frozen_class_names - matched_class_names
     if unmatched_class_names:
         raise ValueError(
-            "FSDP ignored frozen module classes matched no modules: "
-            + ", ".join(sorted(unmatched_class_names))
+            "FSDP ignored frozen module classes matched no modules: " + ", ".join(sorted(unmatched_class_names))
         )
-    empty_class_names = {
-        name for name, param_ids in frozen_param_ids_by_class.items() if not param_ids
-    }
+    empty_class_names = {name for name, param_ids in frozen_param_ids_by_class.items() if not param_ids}
     if empty_class_names:
         raise ValueError(
-            "FSDP ignored frozen module classes matched no parameters: "
-            + ", ".join(sorted(empty_class_names))
+            "FSDP ignored frozen module classes matched no parameters: " + ", ".join(sorted(empty_class_names))
         )
 
     ignored_params = [
-        (parameter_names.get(param_id, f"<parameter:{param_id}>"), param)
-        for param_id, param in ignored_by_id.items()
+        (parameter_names.get(param_id, f"<parameter:{param_id}>"), param) for param_id, param in ignored_by_id.items()
     ]
     trainable = [name for name, param in ignored_params if param.requires_grad]
     if trainable:
@@ -219,11 +228,7 @@ def build_ignored_params(training_args, model: nn.Module, ctx: DistributedContex
 
     ignored_frozen_dtype = None
     if training_args.fsdp_ignored_frozen_param_dtype is not None:
-        from loongforge.engines.torch.utils.runtime import parse_dtype_from_str
-
-        ignored_frozen_dtype = parse_dtype_from_str(
-            training_args.fsdp_ignored_frozen_param_dtype
-        )
+        ignored_frozen_dtype = parse_dtype_from_str(training_args.fsdp_ignored_frozen_param_dtype)
 
     # fully_shard does not move ignored params to the device, so do it here.
     # Meta tensors cannot be materialized generically: argument validation
@@ -232,34 +237,26 @@ def build_ignored_params(training_args, model: nn.Module, ctx: DistributedContex
         for param in ignored:
             target_dtype = (
                 ignored_frozen_dtype
-                if id(param) in frozen_param_ids
-                and torch.is_floating_point(param)
-                and ignored_frozen_dtype is not None
+                if id(param) in frozen_param_ids and torch.is_floating_point(param) and ignored_frozen_dtype is not None
                 else param.dtype
             )
-            if not param.is_meta and (
-                param.device != ctx.device or param.dtype != target_dtype
-            ):
+            if not param.is_meta and (param.device != ctx.device or param.dtype != target_dtype):
                 param.data = param.to(device=ctx.device, dtype=target_dtype)
 
     if ignored_params:
         logger.info(
             "FSDP2 ignores %d frozen parameters: %s",
-            len(ignored_params), ", ".join(n for n, _ in ignored_params[:8]),
+            len(ignored_params),
+            ", ".join(n for n, _ in ignored_params[:8]),
         )
     if frozen_param_ids:
-        frozen_params = [
-            param for param in ignored if id(param) in frozen_param_ids
-        ]
-        ignored_bytes = sum(
-            param.numel() * param.element_size() for param in frozen_params
-        )
+        frozen_params = [param for param in ignored if id(param) in frozen_param_ids]
+        ignored_bytes = sum(param.numel() * param.element_size() for param in frozen_params)
         logger.info(
-            "FSDP2 leaves %d frozen module parameters replicated "
-            "(%d elements, %.2f GiB, dtype=%s) from modules: %s",
+            "FSDP2 leaves %d frozen module parameters replicated (%d elements, %.2f GiB, dtype=%s) from modules: %s",
             len(frozen_params),
             sum(param.numel() for param in frozen_params),
-            ignored_bytes / (1024 ** 3),
+            ignored_bytes / (1024**3),
             ignored_frozen_dtype or "original",
             ", ".join(matched_module_names),
         )
@@ -304,18 +301,17 @@ def build_fsdp_device_mesh(training_args, ctx: DistributedContext):
 
     if ctx.world_size % shard_size != 0:
         raise ValueError(
-            f"HSDP requires world_size divisible by hsdp_shard_size, "
-            f"got {ctx.world_size} % {shard_size} != 0."
+            f"HSDP requires world_size divisible by hsdp_shard_size, got {ctx.world_size} % {shard_size} != 0."
         )
 
     replica_size = ctx.world_size // shard_size
     if replica_size == 1:
-        logger.warning(
-            "--hsdp-shard-size with one replica group is equivalent to plain FSDP."
-        )
+        logger.warning("--hsdp-shard-size with one replica group is equivalent to plain FSDP.")
     if is_rank_zero():
         logger.info("Using HSDP 2D mesh: replica=%d, shard=%d.", replica_size, shard_size)
 
     return init_device_mesh(
-        "cuda", (replica_size, shard_size), mesh_dim_names=("replica", "shard"),
+        "cuda",
+        (replica_size, shard_size),
+        mesh_dim_names=("replica", "shard"),
     )

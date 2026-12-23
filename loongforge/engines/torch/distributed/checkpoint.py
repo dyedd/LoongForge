@@ -17,6 +17,8 @@ Supports three formats selected via ``--save-format``:
 keep working unchanged.
 """
 
+from __future__ import annotations
+
 import concurrent.futures
 import gc
 import json
@@ -25,12 +27,13 @@ import os
 import random
 import shutil
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import fields, is_dataclass
+from dataclasses import Field, fields, is_dataclass
 from enum import Enum
-from typing import Dict, Optional, Tuple
+from pathlib import Path
+from typing import TYPE_CHECKING, ClassVar, Dict, Optional, Protocol, Tuple
 
 import numpy as np
 try:
@@ -45,15 +48,34 @@ from torch.distributed.checkpoint import FileSystemReader
 from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
+    get_model_state_dict,
     get_state_dict,
+    set_model_state_dict,
     set_state_dict,
 )
 from torch.distributed.fsdp import FSDPModule
 from safetensors.torch import load_file, save_file
 from torch.distributed.tensor import DTensor
 
+from loongforge.engines.torch.optimizer.dmuon import DMuonOptimizerAdapter
+
 from .context import DistributedContext
+from .deepspeed import is_deepspeed_engine
 from .utils import is_dmuon_model, unwrap_dmuon_optimizer, unwrap_model
+
+if TYPE_CHECKING:
+    from loongforge.training.torch_args import TrainingArgs
+
+CheckpointValue = (
+    torch.Tensor | str | int | float | bool | None
+    | list["CheckpointValue"] | tuple["CheckpointValue", ...] | dict[str | int, "CheckpointValue"]
+)
+
+
+class CheckpointConfiguration(Protocol):
+    """Dataclass configuration serialized alongside a model checkpoint."""
+
+    __dataclass_fields__: ClassVar[dict[str, Field[CheckpointValue]]]
 
 logger = logging.getLogger(__name__)
 
@@ -182,15 +204,38 @@ def save_checkpoint(
     training_args,
     epoch: int = 0,
     dataloader_state: Optional[Dict] = None,
-    model_cfg=None,
-    data_cfg=None,
+    model_cfg: CheckpointConfiguration | dict[str, CheckpointValue] | None = None,
+    data_cfg: CheckpointConfiguration | dict[str, CheckpointValue] | None = None,
 ):
     """Save a full checkpoint or a consolidated LoRA adapter checkpoint."""
+    return save_checkpoint_directory(
+        model, optimizer, scheduler, step,
+        Path(checkpoint_dir) / f"steps_{step}", ctx, training_args,
+        epoch=epoch, dataloader_state=dataloader_state,
+        model_cfg=model_cfg, data_cfg=data_cfg,
+    )
+
+
+def save_checkpoint_directory(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None,
+    step: int,
+    directory: Path,
+    ctx: DistributedContext,
+    training_args: TrainingArgs,
+    *,
+    epoch: int = 0,
+    dataloader_state: dict[str, CheckpointValue] | None = None,
+    model_cfg: CheckpointConfiguration | dict[str, CheckpointValue] | None = None,
+    data_cfg: CheckpointConfiguration | dict[str, CheckpointValue] | None = None,
+) -> None:
+    """Save the training checkpoint in the caller's exact directory."""
     # Make sure any previous async save has finalized before we touch a new
     # ``steps_{N}`` dir or stage another state-dict snapshot.
     flush_pending_save(ctx)
 
-    path = os.path.join(checkpoint_dir, f"steps_{step}")
+    path = str(directory)
     use_lora = bool(training_args.use_lora)
     save_format = "safetensors" if use_lora else training_args.save_format
     async_save = (
@@ -431,7 +476,9 @@ def _write_processor_config(path: str, data_cfg) -> None:
         json.dump({"processor_kwargs": processor_kwargs}, f, indent=2)
 
 
-def load_pretrained(model: nn.Module, checkpoint_path: str, ctx: DistributedContext) -> nn.Module:
+def load_pretrained(
+    model: nn.Module, checkpoint_path: str, ctx: DistributedContext, *, strict: bool = False
+) -> nn.Module:
     """Load pretrained weights (call BEFORE DDP/FSDP wrapping).
 
     Only consumes consolidated single-file weights (``model.safetensors`` /
@@ -443,6 +490,14 @@ def load_pretrained(model: nn.Module, checkpoint_path: str, ctx: DistributedCont
 
     resolved = _resolve_file(checkpoint_path)
     sd = _load_sd(resolved)
+    if strict:
+        with canonical_state_dict(unwrap_model(model)):
+            set_model_state_dict(
+                model, sd, options=StateDictOptions(full_state_dict=True, strict=True)
+            )
+        if ctx.is_main:
+            logger.info(f"Loaded checkpoint model: {checkpoint_path}")
+        return model
 
     # Filter out shape mismatches
     model_sd = model.state_dict()
@@ -611,21 +666,26 @@ def _save_legacy(
 
     if ctx.is_main:
         if use_lora:
-            from loongforge.engines.torch.lora import (
+            from loongforge.engines.torch.utils.lora import (
                 get_adapter_state_dict,
                 save_adapter_config,
             )
 
-            adapter_state = get_adapter_state_dict(
-                state_dict,
-                unwrap_model(model),
-            )
+            adapter_model = unwrap_model(model)
+            if not hasattr(adapter_model, "peft_config"):
+                owners = [(path, child) for path, child in adapter_model.named_modules() if hasattr(child, "peft_config")]
+                if len(owners) != 1:
+                    raise ValueError("Adapter export requires a single PEFT model")
+                path_prefix, adapter_model = owners[0]
+                prefix = f"{path_prefix}."
+                state_dict = {name.removeprefix(prefix): value for name, value in state_dict.items() if name.startswith(prefix)}
+            adapter_state = get_adapter_state_dict(state_dict, adapter_model)
             _save_state_dict_safetensors(
                 adapter_state,
                 adapter_file_path(path),
                 metadata={"format": "pt"},
             )
-            save_adapter_config(unwrap_model(model), path)
+            save_adapter_config(adapter_model, path)
             _write_adapter_meta(path, training_args, model_cfg)
             logger.info(
                 "Saved LoRA adapter with %d tensors to %s",
@@ -650,7 +710,7 @@ def _save_legacy(
 
 def _write_adapter_meta(path: str, training_args, model_cfg) -> None:
     """Persist LoongForge metadata alongside the standard PEFT adapter."""
-    from loongforge.engines.torch.lora import adapter_meta
+    from loongforge.engines.torch.utils.lora import adapter_meta
 
     with open(
         os.path.join(path, _ADAPTER_META_FILE),
@@ -765,7 +825,7 @@ def _resume_legacy(model, optimizer, scheduler, checkpoint_path, ctx, restore_rn
     if is_dmuon_model(model):
         resolved = _resolve_file(checkpoint_path)
         model_sd = _load_sd(resolved)
-        dmuon.set_model_state_dict(model, model_sd)
+        set_dmuon_weights(model, model_sd)
         dmuon.set_optimizer_state_dict(
             model,
             unwrap_dmuon_optimizer(optimizer),
@@ -1102,7 +1162,7 @@ def _capture_rank_rng(ctx) -> dict:
         "python": random.getstate(),
         "numpy": np.random.get_state(),
         "torch_cpu": torch.get_rng_state(),
-        "torch_cuda": torch.cuda.get_rng_state(ctx.device) if torch.cuda.is_available() else None,
+        "torch_cuda": torch.cuda.get_rng_state(ctx.device) if ctx.device.type == "cuda" else None,
     }
 
 
@@ -1115,7 +1175,7 @@ def _set_rank_rng(rng: dict, ctx):
     random.setstate(rng["python"])
     np.random.set_state(rng["numpy"])
     torch.set_rng_state(rng["torch_cpu"])
-    if torch.cuda.is_available() and rng.get("torch_cuda") is not None:
+    if ctx.device.type == "cuda" and rng.get("torch_cuda") is not None:
         torch.cuda.set_rng_state(rng["torch_cuda"], device=ctx.device)
 
 
@@ -1149,6 +1209,38 @@ def gather_rng_for_deferred_restore(rng_local, ctx):
     return _gather_rng_for_deferred(rng_local, ctx)
 
 
+def get_dmuon_weights(
+    model: nn.Module, *, cpu_offload: bool, rank0_only: bool
+) -> dict[str, torch.Tensor]:
+    # DMuon gathers unique parameters only. Rollout and checkpoint consumers also need
+    # tied parameter names and persistent buffers from the original state dict.
+    weights = dmuon.get_model_state_dict(model, cpu_offload=cpu_offload, rank0_only=rank0_only)
+    if rank0_only and dist.get_rank() != 0:
+        return weights
+    canonical_names = {id(parameter): name for name, parameter in model.named_parameters()}
+    for name, parameter in model.named_parameters(remove_duplicate=False):
+        if name not in weights:
+            weights[name] = weights[canonical_names[id(parameter)]]
+    for name, buffer in _persistent_buffers(model):
+        weights[name] = buffer.detach().to("cpu", copy=True) if cpu_offload else buffer.detach().clone()
+    return weights
+
+
+def _persistent_buffers(model: nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
+    for name, buffer in model.named_buffers(remove_duplicate=False):
+        path, _, key = name.rpartition(".")
+        if key not in model.get_submodule(path)._non_persistent_buffers_set:
+            yield name, buffer
+
+
+def set_dmuon_weights(model: nn.Module, weights: dict[str, torch.Tensor]) -> None:
+    dmuon.set_model_state_dict(model, weights)
+    for name, buffer in _persistent_buffers(model):
+        # Older checkpoints only contain parameters.
+        if name in weights:
+            buffer.detach().copy_(weights[name])
+
+
 def _get_full_state_dict(
     model: nn.Module,
     ctx: DistributedContext,
@@ -1158,11 +1250,7 @@ def _get_full_state_dict(
 ) -> dict:
     """Get full state dict handling FSDP1/FSDP2/DDP."""
     if is_dmuon_model(model):
-        return dmuon.get_model_state_dict(
-            model,
-            cpu_offload=True,
-            rank0_only=True,
-        )
+        return get_dmuon_weights(model, cpu_offload=True, rank0_only=True)
     if isinstance(model, FSDPModule):
         options = StateDictOptions(
             full_state_dict=True,
@@ -1241,6 +1329,75 @@ def _load_local_optimizer_state_dict(optimizer, state_dict: dict) -> None:
         optimizer.load_state_dict(state_dict)
 
 
+def _rank_local_optimizer_states(
+    optimizer: torch.optim.Optimizer, *, uses_zero: bool
+) -> list[dict[str, CheckpointValue]]:
+    children = _zero_optimizer_children(optimizer) if uses_zero else [optimizer]
+    optimizer_states: list[dict[str, CheckpointValue]] = []
+    for child_optimizer in children:
+        # LR schedulers update ZeRO's public groups. The rank-local optimizer
+        # can retain the previous step's LR until the next ZeRO update, so
+        # checkpoint the public options that the next update will consume.
+        local_optimizer = _rank_local_optimizer(child_optimizer) if uses_zero else child_optimizer
+        _copy_param_group_options(child_optimizer.param_groups, local_optimizer.param_groups)
+        optimizer_states.append(_local_optimizer_state_dict(local_optimizer))
+    return optimizer_states
+
+
+def _restore_rank_local_optimizer_states(
+    optimizer: torch.optim.Optimizer, optimizer_states: list[dict[str, CheckpointValue]], *, uses_zero: bool
+) -> None:
+    children = _zero_optimizer_children(optimizer) if uses_zero else [optimizer]
+    if len(optimizer_states) != len(children):
+        raise RuntimeError(
+            f"Optimizer state count mismatch: checkpoint={len(optimizer_states)}, current={len(children)}."
+        )
+    for child_optimizer, optimizer_state in zip(children, optimizer_states):
+        local_optimizer = _rank_local_optimizer(child_optimizer) if uses_zero else child_optimizer
+        _load_local_optimizer_state_dict(local_optimizer, optimizer_state)
+        _copy_param_group_options(local_optimizer.param_groups, child_optimizer.param_groups)
+
+
+def optimizer_checkpoint_state(
+    model: nn.Module, optimizer: torch.optim.Optimizer, context: DistributedContext
+) -> dict[str, CheckpointValue]:
+    """Snapshot this rank's complete optimizer state, including dedicated masters."""
+    uses_dmuon = isinstance(optimizer, DMuonOptimizerAdapter)
+    if uses_dmuon:
+        optimizer_state = dmuon.get_optimizer_state_dict(
+            model, unwrap_dmuon_optimizer(optimizer), cpu_offload=True, rank0_only=False
+        )
+    else:
+        optimizer_state = _rank_local_optimizer_states(optimizer, uses_zero=_is_zero_optimizer(optimizer))
+    return _cpu_snapshot({
+        "format": "dmuon" if uses_dmuon else "rank_local",
+        "world_size": context.world_size,
+        "rank": context.rank,
+        "optimizer": optimizer_state,
+    })
+
+
+def load_optimizer_checkpoint_state(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    state: dict[str, CheckpointValue],
+    context: DistributedContext,
+) -> None:
+    """Restore this rank's complete optimizer state under the same topology."""
+    if state["world_size"] != context.world_size or state["rank"] != context.rank:
+        raise ValueError("Optimizer checkpoint requires the same world size and rank")
+    uses_dmuon = isinstance(optimizer, DMuonOptimizerAdapter)
+    if state["format"] != ("dmuon" if uses_dmuon else "rank_local"):
+        raise ValueError("Optimizer checkpoint format does not match the optimizer")
+    if uses_dmuon:
+        dmuon.set_optimizer_state_dict(model, unwrap_dmuon_optimizer(optimizer), state["optimizer"])
+    else:
+        _restore_rank_local_optimizer_states(
+            optimizer, state["optimizer"], uses_zero=_is_zero_optimizer(optimizer)
+        )
+        _move_fused_step_to_param_device(optimizer)
+
+
 # Module-level single-worker executor for async (non-DCP) torch.save writes.
 # At most one ZeRO save is in flight at a time (enforced by
 # ``_pending_async_save``), so a single worker suffices.
@@ -1310,13 +1467,7 @@ def _save_zero_optimizer_state(path, optimizer, ctx, async_save: bool = False):
     ctx.barrier()
 
     children = _zero_optimizer_children(optimizer)
-    local_state = []
-    for child in children:
-        # LR schedulers update ZeRO's public groups. The rank-local optimizer
-        # can retain the previous step's LR until the next ZeRO update, so
-        # checkpoint the public options that the next update will consume.
-        _copy_param_group_options(child.param_groups, child.optim.param_groups)
-        local_state.append(_local_optimizer_state_dict(_rank_local_optimizer(child)))
+    local_state = _rank_local_optimizer_states(optimizer, uses_zero=True)
 
     rank_path = os.path.join(state_dir, f"rank_{ctx.rank}.pt")
     future = None
@@ -1386,9 +1537,7 @@ def _load_zero_optimizer_state(checkpoint_path, optimizer, ctx) -> None:
             "ZeRO optimizer state count mismatch in rank file: "
             f"checkpoint={len(local_state)}, current={len(children)}."
         )
-    for child, state_dict in zip(children, local_state):
-        _load_local_optimizer_state_dict(_rank_local_optimizer(child), state_dict)
-        _copy_param_group_options(child.optim.param_groups, child.param_groups)
+    _restore_rank_local_optimizer_states(optimizer, local_state, uses_zero=True)
 
 
 def _restore_zero_optimizer_lrs(optimizer, last_lrs) -> None:
@@ -1401,7 +1550,7 @@ def _restore_zero_optimizer_lrs(optimizer, last_lrs) -> None:
     for param_group, lr in zip(optimizer.param_groups, last_lrs):
         param_group["lr"] = lr
     for child in _zero_optimizer_children(optimizer):
-        _copy_param_group_options(child.param_groups, child.optim.param_groups)
+        _copy_param_group_options(child.param_groups, _rank_local_optimizer(child).param_groups)
 
 
 def _copy_param_group_options(source_groups, target_groups) -> None:
@@ -1505,3 +1654,59 @@ def _load_sd(path: str) -> dict:
     if path.endswith(".safetensors"):
         return load_file(path)
     return torch.load(path, map_location="cpu", weights_only=True)
+
+
+def export_model_weights(
+    model: nn.Module,
+    *,
+    cpu_offload: bool,
+    full_state_dict: bool | None = None,
+    trainable_only: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Export sharded or full model weights across DDP, FSDP2, DMuon, and DeepSpeed."""
+    if is_dmuon_model(model):
+        if full_state_dict is False:
+            raise ValueError("DMuon exports full model state only")
+        weights = get_dmuon_weights(model, cpu_offload=cpu_offload, rank0_only=False)
+        if not trainable_only:
+            return weights
+        trainable_names = {
+            name for name, parameter in unwrap_model(model).named_parameters() if parameter.requires_grad
+        }
+        return {name: tensor for name, tensor in weights.items() if name in trainable_names}
+
+    target_model = unwrap_model(model) if is_deepspeed_engine(model) else model
+    supports_ignore_frozen = "ignore_frozen_params" in StateDictOptions.__dataclass_fields__
+    if trainable_only and supports_ignore_frozen:
+        options = StateDictOptions(
+            full_state_dict=bool(full_state_dict),
+            cpu_offload=cpu_offload,
+            ignore_frozen_params=True,
+        )
+        return get_model_state_dict(target_model, options=options)
+
+    weights = get_model_state_dict(
+        target_model,
+        options=StateDictOptions(full_state_dict=bool(full_state_dict), cpu_offload=cpu_offload),
+    )
+    if not trainable_only:
+        return weights
+    trainable_names = {
+        name for name, parameter in unwrap_model(target_model).named_parameters() if parameter.requires_grad
+    }
+    return {name: tensor for name, tensor in weights.items() if name in trainable_names}
+
+
+def load_model_weights(model: nn.Module, weights: dict[str, torch.Tensor]) -> None:
+    """Load canonical full or DTensor synchronization weights into a wrapped model."""
+    if is_dmuon_model(model):
+        set_dmuon_weights(model, weights)
+        return
+    set_model_state_dict(
+        unwrap_model(model) if is_deepspeed_engine(model) else model,
+        weights,
+        options=StateDictOptions(
+            full_state_dict=not any(isinstance(tensor, DTensor) for tensor in weights.values()),
+            strict=True,
+        ),
+    )

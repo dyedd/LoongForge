@@ -9,7 +9,14 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 
-def get_grad_norm(model: nn.Module) -> float:
+def _gradient_norm(parameters: list[nn.Parameter]) -> torch.Tensor:
+    gradients = [parameter.grad for parameter in parameters if parameter.grad is not None]
+    norm = torch.nn.utils.get_total_norm(gradients, norm_type=2.0)
+    # FSDP2 can return a partial norm. All ranks need the same scalar for clipping and logging.
+    return norm.full_tensor() if isinstance(norm, DTensor) else norm
+
+
+def get_grad_norm(model: nn.Module, *, parameters: list[nn.Parameter] | None = None) -> float:
     """Return the total gradient L2 norm.
 
     FSDP1 delegates to ``FSDP.clip_grad_norm_`` with an infinite threshold so
@@ -28,38 +35,27 @@ def get_grad_norm(model: nn.Module) -> float:
         total_norm = model.clip_grad_norm_(max_norm=float("inf"), norm_type=2.0)
         return float(total_norm)
 
-    else:
-        gradients = [
-            parameter.grad
-            for parameter in model.parameters()
-            if parameter.grad is not None
-        ]
-        if not gradients:
-            return 0.0
-
-        total_norm = torch.nn.utils.get_total_norm(gradients, norm_type=2.0)
-        if isinstance(total_norm, DTensor):
-            total_norm = total_norm.full_tensor()
-        return float(total_norm)
+    return float(_gradient_norm(list(model.parameters()) if parameters is None else parameters))
 
 
-def clip_gradients(model: nn.Module, max_norm: float) -> float:
+def clip_gradients(model: nn.Module, max_norm: float, *, parameters: list[nn.Parameter] | None = None) -> float:
     """Clip gradients in place and return their pre-clipping total L2 norm.
 
     FSDP1 uses ``FSDP.clip_grad_norm_`` so local parameter shards are aggregated
     over the FSDP process group before one global clipping coefficient is
-    applied. The non-FSDP1 branch handles FSDP2 and DDP models with
-    ``torch.nn.utils.clip_grad_norm_``. FSDP2 derives the required collectives
-    from each gradient's DTensor mesh and placements, while DDP gradients are
-    already synchronized before clipping. Unwrapped models use the same path.
+    applied. FSDP2, DDP and unwrapped models use the same global norm for
+    clipping and reporting.
     """
 
     if isinstance(model, FSDP1.FullyShardedDataParallel):
         total_norm = model.clip_grad_norm_(max_norm)
         return float(total_norm)
-    else:
-        total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
-        return float(total_norm)
+
+    if parameters is None:
+        parameters = list(model.parameters())
+    total_norm = _gradient_norm(parameters)
+    torch.nn.utils.clip_grads_with_norm_(parameters, max_norm, total_norm)
+    return float(total_norm)
 
 
 def clean_nan_gradients(model: nn.Module):

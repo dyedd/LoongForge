@@ -69,7 +69,7 @@ class LingBotFinetuneTrainer(FinetuneTrainer):
 
     The optimizer-step orchestration, gradient accumulation, loss-health guard,
     logging, checkpoint cadence, and scheduler lifecycle are inherited from
-    ``FinetuneTrainer``/``BaseTrainer``. Only LingBot's nested FSDP2, DTensor
+    ``FinetuneTrainer``/``TorchTrainer``. Only LingBot's nested FSDP2, DTensor
     gradient helper wiring, precision diagnostics, and final-checkpoint policy
     remain here.
     """
@@ -83,43 +83,49 @@ class LingBotFinetuneTrainer(FinetuneTrainer):
         self._lingbot_loss_guard_records = []
         super().__init__(training_args, model_cfg, data_cfg)
 
-    def _wrap_model_for_training(self):
+    def _wrap_model_for_training(self, model: torch.nn.Module | None = None) -> torch.nn.Module:
         if self.training_args.distributed_strategy != "fsdp":
             raise RuntimeError(
                 "LingBot native nested FSDP2 requires embodied FSDP strategy"
             )
-        from loongforge.models.embodied.lingbot_va.lingbot_fsdp2_adapter import (
+        from loongforge.training.embodied.custom.lingbot_va.lingbot_fsdp2_adapter import (
             wrap_lingbot_torch_nested_fsdp2,
         )
 
-        self.model = wrap_lingbot_torch_nested_fsdp2(
-            self.model, self.training_args, self.ctx
+        target = self.model if model is None else model
+        assert target is not None
+        wrapped = wrap_lingbot_torch_nested_fsdp2(
+            target, self.training_args, self.ctx
         )
+        self._model = wrapped
+        return wrapped
 
-    def _build_optimizer(self):
+    def _build_optimizer(self, model: torch.nn.Module | None = None):
         if self.training_args.distributed_strategy != "fsdp":
             raise RuntimeError(
                 "LingBot native nested FSDP2 requires embodied FSDP strategy"
             )
 
-        from loongforge.models.embodied.lingbot_va.lingbot_fsdp2_adapter import (
+        from loongforge.training.embodied.custom.lingbot_va.lingbot_fsdp2_adapter import (
             apply_lingbot_fsdp2_tuning,
             register_lingbot_post_step_reshard,
         )
 
-        apply_lingbot_fsdp2_tuning(self.model)
-        optimizer = super()._build_optimizer()
+        target = self.model if model is None else model
+        assert target is not None
+        apply_lingbot_fsdp2_tuning(target)
+        optimizer = super()._build_optimizer(target)
         if feature_enabled("LINGBOT_FSDP_RESHARD"):
             reshard_module_count = sum(
                 1
-                for module in self.model.modules()
+                for module in target.modules()
                 if hasattr(module, "set_reshard_after_backward")
             )
             reshard_mode = "framework-default"
         else:
             self._lingbot_post_step_reshard_hook, reshard_module_count = (
                 register_lingbot_post_step_reshard(
-                    self.model,
+                    target,
                     optimizer,
                 )
             )
@@ -171,7 +177,7 @@ class LingBotFinetuneTrainer(FinetuneTrainer):
                     ),
                 )
             )
-            loss.backward()
+            self._ensure_engine_bound().backward(loss)
 
     def _finish_device_loss_guard(self, log_dict: dict, grad_accum: int) -> None:
         records = self._lingbot_loss_guard_records
@@ -209,7 +215,7 @@ class LingBotFinetuneTrainer(FinetuneTrainer):
 
     def _clip_gradients(self, max_norm: float) -> float:
         """Clip RAB=false gradients through the LingBot DTensor helper."""
-        from loongforge.models.embodied.lingbot_va.lingbot_fsdp2_adapter import (
+        from loongforge.training.embodied.custom.lingbot_va.lingbot_fsdp2_adapter import (
             clip_lingbot_optimizer_gradients,
         )
 
@@ -217,7 +223,7 @@ class LingBotFinetuneTrainer(FinetuneTrainer):
 
     def _clean_nan_gradients(self) -> None:
         """Clean the optimizer-owned DTensor gradients used by LingBot."""
-        from loongforge.models.embodied.lingbot_va.lingbot_fsdp2_adapter import (
+        from loongforge.training.embodied.custom.lingbot_va.lingbot_fsdp2_adapter import (
             clean_lingbot_optimizer_gradients,
         )
 

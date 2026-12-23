@@ -11,6 +11,15 @@ global_vars.py - Embodied training global state (three typed singletons).
 All three are frozen dataclass instances produced by parse_train_args().
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from loongforge.training.torch_args import TrainingArgs
+
+_BUILD_ARGS: ContextVar["TrainingArgs | None"] = ContextVar("model_build_args", default=None)
 _EMBODIED_TRAINING_ARGS = None
 _EMBODIED_MODEL_CONFIG = None
 _EMBODIED_DATA_CONFIG = None
@@ -25,8 +34,21 @@ def set_training_args(training_args):
     _EMBODIED_TRAINING_ARGS = training_args
 
 
+@contextmanager
+def model_build_args(args: "TrainingArgs") -> Iterator[None]:
+    """Expose constructor settings for one role without changing the trainer singleton."""
+    token = _BUILD_ARGS.set(args)
+    try:
+        yield
+    finally:
+        _BUILD_ARGS.reset(token)
+
+
 def get_training_args():
     """Retrieve the globally stored training args (TrainingArgs)."""
+    build_args = _BUILD_ARGS.get()
+    if build_args is not None:
+        return build_args
     assert _EMBODIED_TRAINING_ARGS is not None, (
         "training args not initialized; call parse_train_args() first"
     )

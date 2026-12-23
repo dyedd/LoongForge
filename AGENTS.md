@@ -65,7 +65,7 @@ PYTHONPATH=$MEGATRON_PATH:$LOONGFORGE_PATH:$PYTHONPATH \
 - **Trainer registration:** `loongforge/training/trainer_builder.py` loads the active engine's parser and recipes. `register_model_trainer(model_family, training_phase, engine=...)` registers recipes or trainer classes in `TRAINERS_BY_ENGINE`, dispatched by `(engine, model_family, training_phase)`.
 - **Recipes & execution loops:** `loongforge/engines/megatron/` and `loongforge/engines/torch/` implement distributed execution, precision, optimizers, training loops, and checkpointing.
   - *Megatron:* `training/llm/`, `training/vlm/`, and `training/diffusion/` provide recipes whose providers and forward-step callbacks are bound to the pretrain loop by `engines/megatron/runner.py:MegatronTrainer`.
-  - *Torch:* `engines/torch/base_trainer.py:BaseTrainer` defines the training lifecycle. `training/embodied/sft.py:FinetuneTrainer` implements Torch SFT, with model-specific trainers under `training/embodied/custom/`. Passing `--use-tensor-wise-optimizer` enables tensor-wise updates under DDP.
+  - *Torch:* `engines/torch/runner.py:TorchTrainer` and `TorchEngine` define the training lifecycle and execution runtime. `training/embodied/sft.py:FinetuneTrainer` implements Torch SFT, with model-specific trainers under `training/embodied/custom/`. Passing `--use-tensor-wise-optimizer` enables tensor-wise updates under DDP.
 
 ### Models, data, evaluation & repository layout
 

@@ -17,15 +17,12 @@ from .builders import build_fsdp_device_mesh, build_ignored_params, build_mp_pol
 class FSDPWrapContext:
     """FSDP wrapping configuration.
 
-    ``fsdp_kwargs`` holds the arguments passed verbatim to ``fully_shard`` for
-    every group, so mesh, mixed precision policy and ignored params are built
-    once per wrap pass rather than per group. The reshard fields are resolved
-    per group instead (see ``resolve_reshard_policy``).
+    fsdp_kwargs is passed unchanged to every group. None in reshard_overrides selects reshard_default.
     """
 
     fsdp_kwargs: dict
     reshard_default: bool | int | None
-    reshard_overrides: dict[str, bool | int]
+    reshard_overrides: dict[str, bool | int | None]
     no_wrap_classes: set[str] = field(default_factory=set)
 
     @classmethod

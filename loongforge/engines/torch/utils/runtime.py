@@ -9,13 +9,50 @@ import os
 import random
 import time
 from datetime import datetime
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 import torch
 
 
-from loongforge.engines.torch.distributed.utils import is_rank_zero 
+from loongforge.engines.torch.distributed.utils import is_rank_zero
+
+
+if TYPE_CHECKING:
+    from loongforge.training.torch_args import TrainingArgs
+
+
+DTYPES: dict[str, torch.dtype] = {
+    "fp32": torch.float32,
+    "float32": torch.float32,
+    "bf16": torch.bfloat16,
+    "bfloat16": torch.bfloat16,
+    "fp16": torch.float16,
+    "float16": torch.float16,
+}
+
+
+def parse_dtype_from_str(dtype_name: str) -> torch.dtype:
+    """Resolve a configured floating-point dtype."""
+    try:
+        return DTYPES[dtype_name]
+    except KeyError as error:
+        raise ValueError(f"Unsupported FSDP dtype {dtype_name!r}") from error
+
+
+def configure_runtime(training_args: "TrainingArgs") -> None:
+    set_seed(training_args.seed, training_args.set_seed_by_rank)
+    if training_args.deterministic_mode:
+        set_deterministic()
+    if training_args.cudnn_benchmark:
+        if training_args.deterministic_mode:
+            raise ValueError(
+                "--cudnn-benchmark and --deterministic-mode conflict: autotuning "
+                "picks algorithms per shape and is not reproducible."
+            )
+        torch.backends.cudnn.benchmark = True
+    if training_args.disable_tf32:
+        set_precision(allow_tf32=False)
 
 
 def resolve_dtype(dtype_str: str) -> torch.dtype:
@@ -28,23 +65,6 @@ def resolve_dtype(dtype_str: str) -> torch.dtype:
     }
 
     return mapping[dtype_str]
-
-
-def parse_dtype_from_str(dtype_name: str) -> torch.dtype:
-    """Map an FSDP CLI dtype name or alias to ``torch.dtype``."""
-    DTYPE_MAP_BY_STR = {
-        "fp32": torch.float32,
-        "float32": torch.float32,
-        "bf16": torch.bfloat16,
-        "bfloat16": torch.bfloat16,
-        "fp16": torch.float16,
-        "float16": torch.float16,
-    }
-
-    try:
-        return DTYPE_MAP_BY_STR[dtype_name]
-    except KeyError as exc:
-        raise ValueError(f"Unsupported FSDP dtype {dtype_name!r}") from exc
 
 
 logger = logging.getLogger(__name__)

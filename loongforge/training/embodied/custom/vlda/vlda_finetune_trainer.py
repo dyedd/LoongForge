@@ -106,9 +106,6 @@ class VLDAFinetuneTrainer(FinetuneTrainer):
         self._resume_vlda_manifest = manifest
         self.data_cfg = replace(self.data_cfg, norm_stats_path=str(stats_path))
         self._load_pretrained(path)
-        self.completed_steps = step
-        self.current_epoch = epoch
-        self.logger.log_resume(step)
 
     def _build_dataloaders(self):
         loaders = super()._build_dataloaders()
@@ -119,7 +116,7 @@ class VLDAFinetuneTrainer(FinetuneTrainer):
         return loaders
 
     def _on_step_end(self, metrics):
-        # BaseTrainer increments completed_steps before this hook. The original
+        # TorchTrainer records completed_steps before this hook. The original
         # VLDA schedule uses the just-finished step's zero-based index.
         fraction = (self.completed_steps - 1) / self.train_iters
         momentum = self.model_cfg.ema_start + fraction * (self.model_cfg.ema_end - self.model_cfg.ema_start)

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict
 
 from loongforge.evaluation.embodied.factories.registry import register_factory
 from loongforge.evaluation.embodied.servers.eval_server_config import EvalServerArgs
@@ -29,6 +29,9 @@ from loongforge.evaluation.embodied.servers.loongforge_policy import (
 from loongforge.models.embodied.giga_brain07.model_configuration_giga_brain07 import (
     GigaBrain07ModelConfig,
 )
+
+if TYPE_CHECKING:
+    from loongforge.data.embodied.giga_brain07.transforms.data_configuration_giga_brain07 import GigaBrain07DataConfig
 
 # Default GigaBrain camera layout (matches the training ImageTransform default:
 # cam_high + two wrist cams) and 224x224 SigLIP resize.
@@ -75,12 +78,15 @@ class GigaBrain07ModelFactory:
         cls,
         model_cfg: GigaBrain07ModelConfig,
         server_args: EvalServerArgs,
+        *,
+        data_cfg: GigaBrain07DataConfig | None = None,
     ) -> PredictActionModelSpec:
         """Create GigaBrain07Policy and return it with metadata for the generic eval policy.
 
         Args:
             model_cfg: Typed GigaBrain07ModelConfig resolved from the eval YAML model section.
             server_args: Typed EvalServerArgs with runtime/infra options.
+            data_cfg: Training camera layout and prompt settings, if supplied by the caller.
         """
         import torch
 
@@ -115,12 +121,24 @@ class GigaBrain07ModelFactory:
 
         # Wire eval-only preprocessing. 'prompt' state mode folds the discretized
         # state into the text prompt; the continuous-state modes do not.
+        prompt_cfg = None
+        if data_cfg is not None:
+            from loongforge.models.embodied.giga_brain07.giga_brain07_processor import (
+                infer_end_effector_type_from_delta_mask,
+            )
+
+            prompt_cfg = {
+                "enable_control_mode_token": data_cfg.enable_control_mode_token,
+                "enable_end_effector_token": data_cfg.enable_end_effector_token,
+                "end_effector_override": infer_end_effector_type_from_delta_mask(data_cfg.delta_mask),
+            }
         model.configure_eval(
             processor_path=tokenizer_path,
-            resize_imgs_with_padding=_DEFAULT_RESIZE,
-            present_img_keys=_DEFAULT_PRESENT_IMG_KEYS,
-            max_length=_DEFAULT_MAX_LENGTH,
-            discrete_state_input=(getattr(model, "state_input_mode", "prompt") == "prompt"),
+            resize_imgs_with_padding=data_cfg.resize_hw if data_cfg else _DEFAULT_RESIZE,
+            present_img_keys=data_cfg.camera_keys if data_cfg else _DEFAULT_PRESENT_IMG_KEYS,
+            max_length=data_cfg.max_length if data_cfg else _DEFAULT_MAX_LENGTH,
+            discrete_state_input=data_cfg.discrete_state_input if data_cfg else model.state_input_mode == "prompt",
+            prompt_cfg=prompt_cfg,
         )
 
         model = model.to(resolved_device)

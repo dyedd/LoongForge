@@ -1724,8 +1724,6 @@ class GigaBrain07Policy(ModelMixin, ConfigMixin):
         Returns:
             ``np.ndarray`` of shape ``[B, n_action_steps, max_action_dim]``.
         """
-        import numpy as np
-
         del kwargs  # extra eval payload keys (unnorm_key, cfg_scale, ...) are ignored
         self.eval()
         device = next(self.parameters()).device
@@ -1767,25 +1765,22 @@ class GigaBrain07Policy(ModelMixin, ConfigMixin):
 
             state_normalize = Normalize(state_stats, use_quantiles=state_use_q)
 
-        def _prep_state_vec(idx: int) -> Tensor | None:
-            if state is None:
-                return None
-            s = state
-            if not isinstance(s, torch.Tensor):
-                s = torch.as_tensor(np.asarray(s), dtype=torch.float32)
-            s = s.to(dtype=torch.float32)
-            if s.dim() == 1:
-                s = s.unsqueeze(0).expand(batch_size, -1)
-            if s.shape[0] != batch_size:
-                raise ValueError(f'predict_action: state batch {s.shape[0]} != image batch {batch_size}.')
-            vec = s[idx]
+        state_vectors: Tensor | None = None
+        proprio_mask: Tensor | None = None
+        if state is not None:
+            state_vectors = torch.as_tensor(state, dtype=torch.float32)
+            if state_vectors.ndim == 1:
+                state_vectors = state_vectors.expand(batch_size, -1)
+            if state_vectors.shape[0] != batch_size:
+                raise ValueError(f'predict_action: state batch {state_vectors.shape[0]} != image batch {batch_size}.')
+            if self.state_input_mode == 'proprio_anchor':
+                valid = ~state_vectors[..., : self.propri_dim].isnan()
+                proprio_mask = F.pad(valid, (0, self.propri_dim - valid.shape[-1]))
+                state_vectors = state_vectors.nan_to_num()
             if state_normalize is not None:
-                vec = state_normalize(vec, embodiment_id=emb_key)
-            if vec.shape[-1] < self.max_state_dim:
-                vec = F.pad(vec, (0, self.max_state_dim - vec.shape[-1]))
-            elif vec.shape[-1] > self.max_state_dim:
-                vec = vec[..., : self.max_state_dim]
-            return vec
+                state_vectors = state_normalize(state_vectors, embodiment_id=emb_key)
+            state_vectors = state_vectors[..., : self.max_state_dim]
+            state_vectors = F.pad(state_vectors, (0, self.max_state_dim - state_vectors.shape[-1]))
 
         # Per-sample preprocessing, then stack to batched model inputs.
         per_sample_imgs: list[list[Tensor]] = []
@@ -1793,7 +1788,6 @@ class GigaBrain07Policy(ModelMixin, ConfigMixin):
         lang_tokens_rows: list[Tensor] = []
         lang_masks_rows: list[Tensor] = []
         lang_att_rows: list[Tensor] = []
-        proprio_rows: list[Tensor] = []
 
         for i in range(batch_size):
             views = images[i]
@@ -1806,9 +1800,8 @@ class GigaBrain07Policy(ModelMixin, ConfigMixin):
             for v, view in enumerate(views):
                 data[present_keys[v]] = self._coerce_eval_view_to_chw(view)
 
-            state_vec = _prep_state_vec(i)
-            if state_vec is not None:
-                data['observation.state'] = state_vec
+            if state_vectors is not None:
+                data['observation.state'] = state_vectors[i]
             data['task'] = str(instructions[i])
             data['embodiment_id'] = emb_key
 
@@ -1820,8 +1813,6 @@ class GigaBrain07Policy(ModelMixin, ConfigMixin):
             lang_tokens_rows.append(lang_ids)
             lang_masks_rows.append(lang_mask)
             lang_att_rows.append(lang_att)
-            if self.state_input_mode == 'proprio_anchor':
-                proprio_rows.append(state_vec if state_vec is not None else torch.zeros(self.max_state_dim))
 
         num_cameras = len(per_sample_imgs[0])
         images_list = [
@@ -1848,10 +1839,8 @@ class GigaBrain07Policy(ModelMixin, ConfigMixin):
 
         # Wire the continuous-state paths when the model expects them. The
         # 'prompt' mode already folded the discretized state into lang_tokens.
-        if self.state_input_mode == 'proprio_memory' and state is not None:
-            state_mem = torch.stack(
-                [(_prep_state_vec(i)) for i in range(batch_size)], dim=0
-            ).to(device=device, dtype=torch.float32)
+        if self.state_input_mode == 'proprio_memory' and state_vectors is not None:
+            state_mem = state_vectors.to(device=device)
             # [B, D] -> [B, K, D] with K = observation_memory_size (repeat current frame).
             state_mem = state_mem[:, None, :].expand(batch_size, self.observation_memory_size, self.max_state_dim).contiguous()
             sample_kwargs['state_memory'] = state_mem
@@ -1859,11 +1848,14 @@ class GigaBrain07Policy(ModelMixin, ConfigMixin):
                 batch_size, self.observation_memory_size, dtype=torch.bool, device=device
             )
         elif self.state_input_mode == 'proprio_anchor':
-            propri = torch.stack(proprio_rows, dim=0).to(device=device, dtype=torch.float32)
-            propri = propri[..., : self.propri_dim]
+            if state_vectors is None:
+                state_vectors = torch.zeros(batch_size, self.propri_dim, device=device)
+            propri = state_vectors[..., : self.propri_dim].to(device=device)
             sample_kwargs['proprioception'] = propri[:, None, :]
-            sample_kwargs['agent_pos_mask'] = torch.ones(
-                batch_size, 1, self.propri_dim, dtype=torch.float32, device=device
+            sample_kwargs['agent_pos_mask'] = (
+                proprio_mask.to(device=device, dtype=torch.float32)[:, None, :]
+                if proprio_mask is not None
+                else torch.zeros_like(propri[:, None, :])
             )
             sample_kwargs['proprioception_present'] = torch.ones(batch_size, dtype=torch.bool, device=device)
 

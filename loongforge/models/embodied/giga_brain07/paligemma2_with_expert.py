@@ -200,7 +200,7 @@ class SiglipVisionTransformer(nn.Module):
         with nvtx_range('siglip_embed'):
             hidden_states = self.embeddings(pixel_values, interpolate_pos_encoding=interpolate_pos_encoding)
             hidden_states = hidden_states.to(dtype=torch.bfloat16)
-        with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+        with torch.autocast(device_type=hidden_states.device.type, dtype=torch.bfloat16):
             with nvtx_range('siglip_encoder'):
                 encoder_outputs: BaseModelOutput = self.encoder(
                     inputs_embeds=hidden_states,
@@ -268,7 +268,7 @@ class SiglipVisionTransformer(nn.Module):
         encoder_states = () if output_hidden_states else None
         all_attentions = () if output_attentions else None
 
-        with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+        with torch.autocast(device_type=hidden_states.device.type, dtype=torch.bfloat16):
             for layer_idx, encoder_layer in enumerate(self.encoder.layers):
                 if output_hidden_states:
                     encoder_states = encoder_states + (hidden_states[:, -1],)
@@ -335,7 +335,7 @@ class SiglipVisionTransformer(nn.Module):
             history_states = history_states + full_pos_emb[:, :-1]
             history_states = history_states.to(dtype=torch.bfloat16)
 
-            with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+            with torch.autocast(device_type=history_states.device.type, dtype=torch.bfloat16):
                 for layer_idx, encoder_layer in enumerate(self.encoder.layers):
                     if layer_idx % self.temporal_attention_interval == 0:
                         cached_history_states.append(history_states)
@@ -359,7 +359,7 @@ class SiglipVisionTransformer(nn.Module):
         # (pos_emb is normalized to subtract the last frame), so no add needed.
         hidden_states = hidden_states.to(dtype=torch.bfloat16)
 
-        with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+        with torch.autocast(device_type=hidden_states.device.type, dtype=torch.bfloat16):
             cache_iter = iter(cached_history_states)
             for layer_idx, encoder_layer in enumerate(self.encoder.layers):
                 if layer_idx % self.temporal_attention_interval == 0:
@@ -1141,7 +1141,7 @@ class PaliGemma2WithExpertModel(nn.Module):
             adarms_cond = [None, None]
         inputs_embeds = [input_embed.to(dtype=torch.bfloat16) if input_embed is not None else None for input_embed in inputs_embeds]
 
-        with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+        with torch.autocast(device_type=position_ids.device.type, dtype=torch.bfloat16):
             if use_cache and past_key_values is None:
                 past_key_values = {}
 

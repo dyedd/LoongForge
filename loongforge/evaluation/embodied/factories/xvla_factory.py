@@ -50,7 +50,10 @@ class XVLAModelFactory:
         # XVLA lazily loads tokenizer/image-processor from _processor_path at first inference.
         model._processor_path = tokenizer_path
         model._num_image_views = int(getattr(model_cfg, "num_image_views", 3) or 3)
-        if not server_args.random_init:
+        if server_args.random_init:
+            # Florence2 allocates this projection with torch.empty and expects a checkpoint to populate it.
+            torch.nn.init.xavier_uniform_(model.model.vlm.image_projection)
+        else:
             model.load_pretrained(pretrained_path, device=str(resolved_device) if resolved_device is not None else None)
         model = model.to(resolved_device)
         model.eval()

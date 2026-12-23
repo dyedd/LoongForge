@@ -98,7 +98,7 @@ class VPP2KeyMappingTransform(BaseTransform):
         context[~mask] = 0.0
         return context, torch.ones_like(mask)
 
-    def apply(self, data: dict[str, Any]) -> dict[str, Any]:
+    def prepare_observation(self, data: dict[str, Any]) -> dict[str, Any]:
         image = data["observation.images.image"].float()
         wrist = data["observation.images.wrist_image"].float()
         resized = [
@@ -122,12 +122,18 @@ class VPP2KeyMappingTransform(BaseTransform):
             proprio = proprio.unsqueeze(0)
         return {
             "video": video,
-            "video_num_frames": torch.tensor(video.shape[1], dtype=torch.int64),
-            "action": torch.as_tensor(data["action"], dtype=torch.float32),
             "proprio": proprio[:1],
             "prompt": prompt,
             "context": context,
             "context_mask": context_mask,
+        }
+
+    def apply(self, data: dict[str, Any]) -> dict[str, Any]:
+        observation = self.prepare_observation(data)
+        return {
+            **observation,
+            "video_num_frames": torch.tensor(observation["video"].shape[1], dtype=torch.int64),
+            "action": torch.as_tensor(data["action"], dtype=torch.float32),
             "image_is_pad": torch.as_tensor(data["image_is_pad"], dtype=torch.bool),
             "action_is_pad": torch.as_tensor(data["action_is_pad"], dtype=torch.bool),
             "proprio_is_pad": torch.zeros((1,), dtype=torch.bool),

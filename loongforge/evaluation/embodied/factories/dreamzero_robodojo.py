@@ -242,6 +242,11 @@ class DreamZeroRoboDojoEvalModel:
         self._frames: List[deque] = []
         self._queue: deque = deque()
 
+    @property
+    def model(self) -> Any:
+        """Return the underlying DreamZero nn.Module."""
+        return self._infer_model.model
+
     def reset(self) -> None:
         """Drop all session state, including the model's KV / language caches."""
         self._episode_id = None
@@ -266,16 +271,13 @@ class DreamZeroRoboDojoEvalModel:
         padded[: state.size] = state
         return video, agibot_prompt(instruction), padded, raw_state20
 
-    def predict_action(
+    def _observe_and_generate_chunk(
         self,
         images: list,
         instructions: list,
-        state: Optional[np.ndarray] = None,
-        episode_id: str = "default",
-        episode_step: int = 0,
-        **kwargs: Any,
-    ) -> np.ndarray:
-        """One env step: buffer the three views, refill the 24-step chunk if empty, pop one action."""
+        state: Optional[np.ndarray],
+        episode_id: str,
+    ) -> np.ndarray | None:
         if state is None:
             raise ValueError("DreamZero RoboDojo eval requires the 14-D joint state")
         views = images[0] if images and isinstance(images[0], list) else images
@@ -288,18 +290,53 @@ class DreamZeroRoboDojoEvalModel:
             if image.ndim != 3 or image.shape[-1] not in (3, 4):
                 raise ValueError(f"expected HWC RGB view, got {image.shape}")
             buf.append(image[..., :3].astype(np.uint8))
-        if not self._queue:
-            video, prompt, state_norm, raw_state20 = self.build_inputs(str(instructions[0]), state)
-            chunk = self._infer_model.predict(
-                video=video,
-                prompt=prompt,
-                negative_prompt=self._negative_prompt,
-                state=state_norm,
-                apply_eval_image_transform=False,
-            )
-            chunk = np.asarray(chunk, dtype=np.float32).reshape(-1, np.asarray(chunk).shape[-1])
-            actions = self._stats.unnormalize_action(chunk[:, : sum(d for _, d in AGIBOT_ACTION_KEYS)])
-            self._queue.extend(agibot_chunk_to_joint14(actions, raw_state20, self._action_horizon))
-            if not self._queue:
-                raise RuntimeError("DreamZero predict returned an empty action chunk")
+        if self._queue:
+            return None
+        video, prompt, state_norm, raw_state20 = self.build_inputs(str(instructions[0]), state)
+        chunk = self._infer_model.predict(
+            video=video,
+            prompt=prompt,
+            negative_prompt=self._negative_prompt,
+            state=state_norm,
+            apply_eval_image_transform=False,
+        )
+        chunk = np.asarray(chunk, dtype=np.float32).reshape(-1, np.asarray(chunk).shape[-1])
+        actions = self._stats.unnormalize_action(chunk[:, : sum(d for _, d in AGIBOT_ACTION_KEYS)])
+        joint_chunk = agibot_chunk_to_joint14(actions, raw_state20, self._action_horizon)
+        if joint_chunk.shape[0] == 0:
+            raise RuntimeError("DreamZero predict returned an empty action chunk")
+        return joint_chunk
+
+    def predict_action_chunk(
+        self,
+        images: list,
+        instructions: list,
+        state: Optional[np.ndarray] = None,
+        episode_id: str = "default",
+        episode_step: int = 0,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Predict and return one full 14-D joint action chunk."""
+        del episode_step, kwargs
+        chunk = self._observe_and_generate_chunk(images, instructions, state, episode_id)
+        if chunk is not None:
+            return chunk
+        drained = np.asarray(list(self._queue), dtype=np.float32)
+        self._queue.clear()
+        return drained
+
+    def predict_action(
+        self,
+        images: list,
+        instructions: list,
+        state: Optional[np.ndarray] = None,
+        episode_id: str = "default",
+        episode_step: int = 0,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """One env step: buffer the three views, refill the 24-step chunk if empty, pop one action."""
+        del episode_step, kwargs
+        chunk = self._observe_and_generate_chunk(images, instructions, state, episode_id)
+        if chunk is not None:
+            self._queue.extend(chunk)
         return self._queue.popleft()[None, :]

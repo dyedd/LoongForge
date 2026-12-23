@@ -38,6 +38,10 @@ class GigaBrain07ModelConfig:
     action_horizon: int = 50
     max_action_dim: int = 32
 
+    # Rollout equivalents of the per-episode motion flags in the training data.
+    is_robot_moving: bool = False
+    is_body_moving: bool = False
+
     # llm (next-token) loss weight -- giga a2d finetune uses 0.0.
     llm_loss_weight: float = 0.0
 

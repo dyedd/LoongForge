@@ -760,29 +760,14 @@ class LingBotVAPredictActionModel(nn.Module):
         )
         state.begin_chunk()
 
-    # ── the eval entry point ─────────────────────────────────────────
-    @torch.no_grad()
-    def predict_action(
+    def _ensure_action_queue(
         self,
         images,
         instructions,
-        state=None,
-        dataset_stats=None,
-        episode_id: str = "default",
-        episode_step: int = 0,
-        **kwargs: Any,
-    ) -> np.ndarray:
-        """Return the action for the current env step as ``[1, n_used]``.
-
-        Requires ``disable_action_cache=True`` on the eval side so this is called once per
-        env step: every observation either conditions the first chunk, or is buffered as a
-        keyframe for the closed-loop feedback.
-
-        ``state`` (proprioception) and ``dataset_stats`` are part of the shared contract but
-        unused here — LingBot-VA conditions on images and text only, and the action quantiles
-        come from the config.
-        """
-        del state, dataset_stats  # unused by this model; see docstring
+        *,
+        episode_id: str,
+        episode_step: int,
+    ):
         self.eval()
         self._ensure_frozen_modules()
 
@@ -810,7 +795,56 @@ class LingBotVAPredictActionModel(nn.Module):
                     rollout, None, frame_st_id=rollout.frame_st_id
                 )
                 self._refill_queue(rollout, actions, drop_first_frame=False)
+        return rollout
 
+    # ── the eval entry points ────────────────────────────────────────
+    @torch.no_grad()
+    def predict_action_chunk(
+        self,
+        images,
+        instructions,
+        state=None,
+        dataset_stats=None,
+        episode_id: str = "default",
+        episode_step: int = 0,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Predict and drain one full action chunk of shape ``[n_steps, n_used]``."""
+        del state, dataset_stats, kwargs
+        rollout = self._ensure_action_queue(
+            images, instructions, episode_id=episode_id, episode_step=episode_step
+        )
+        chunk = list(rollout.action_queue)
+        rollout.action_queue.clear()
+        for _ in chunk:
+            rollout.advance_exec_step(self.config.action_per_frame)
+        return np.asarray(chunk, dtype=np.float32)
+
+    @torch.no_grad()
+    def predict_action(
+        self,
+        images,
+        instructions,
+        state=None,
+        dataset_stats=None,
+        episode_id: str = "default",
+        episode_step: int = 0,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Return the action for the current env step as ``[1, n_used]``.
+
+        Requires ``disable_action_cache=True`` on the eval side so this is called once per
+        env step: every observation either conditions the first chunk, or is buffered as a
+        keyframe for the closed-loop feedback.
+
+        ``state`` (proprioception) and ``dataset_stats`` are part of the shared contract but
+        unused here — LingBot-VA conditions on images and text only, and the action quantiles
+        come from the config.
+        """
+        del state, dataset_stats, kwargs  # unused by this model; see docstring
+        rollout = self._ensure_action_queue(
+            images, instructions, episode_id=episode_id, episode_step=episode_step
+        )
         action = rollout.action_queue.popleft()
         rollout.advance_exec_step(self.config.action_per_frame)
         return np.asarray(action, dtype=np.float32).reshape(1, -1)

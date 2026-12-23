@@ -34,6 +34,10 @@ from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
+from loongforge.data.embodied.dreamzero.builder import (
+    DREAMZERO_RUNTIME_EMBODIMENT_ID,
+    LIBERO_PROMPT_TEMPLATE as _LIBERO_PROMPT_TEMPLATE,
+)
 from loongforge.evaluation.embodied.factories.registry import register_factory
 from loongforge.evaluation.embodied.servers.eval_server_config import EvalServerArgs
 from loongforge.evaluation.embodied.servers.loongforge_policy import PredictActionModelSpec
@@ -52,20 +56,12 @@ _DREAMZERO_NEGATIVE_PROMPT = (
     "background, walking backwards."
 )
 
-# Official libero_sim prompt template (dreamzero_collator.py LIBERO_SIM branch).
-_LIBERO_PROMPT_TEMPLATE = (
-    "A multi-view video shows that a robot {instruction} "
-    "The video is split into two horizontal views: the left view shows the "
-    "exterior camera and the right view shows the wrist camera. The robot {instruction}"
-)
-
 # ``libero_sim`` -> WAN action-head projector id in the official multi-
 # embodiment mapping (loongforge/data/embodied/dreamzero/dataset/modality_configs.py). The
 # released RLinf LIBERO-SFT checkpoints, however, train a SINGLE-category
 # projector (``state_encoder.layer1.W`` is ``(1, 64, 1024)``), so the runtime
 # ``embodiment_id`` tensor must be 0 — the model indexes W[cat_ids] directly.
 LIBERO_SIM_EMBODIMENT_ID = 21
-DREAMZERO_RUNTIME_EMBODIMENT_ID = 0
 
 
 @dataclass
@@ -199,8 +195,13 @@ class DreamZeroLiberoEvalModel:
         # Single-session state (see _episode); DreamZero's caches are global.
         self._episode_id: Optional[str] = None
         self._frames: deque = deque()
-        self._queue: deque()
+        self._queue: deque = deque()
         self._first_call = True
+
+    @property
+    def model(self) -> Any:
+        """Return the underlying DreamZero nn.Module."""
+        return self._infer_model.model
 
     def reset(self) -> None:
         """Drop session state (frames, queue, model KV/language caches)."""
@@ -237,6 +238,80 @@ class DreamZeroLiberoEvalModel:
         """
         return np.stack([frames[-1]]).astype(np.uint8)
 
+    def _observe_and_generate_chunk(
+        self,
+        images: list,
+        instructions: list,
+        state: Optional[np.ndarray],
+        episode_id: str,
+    ) -> tuple[deque, np.ndarray | None]:
+        if state is None:
+            raise ValueError("DreamZero LIBERO eval requires the 8D proprio state")
+        views = images[0] if images and isinstance(images[0], list) else images
+        if len(views) < 2:
+            raise ValueError("DreamZero LIBERO eval requires exterior + wrist views")
+        exterior, wrist = np.asarray(views[0]), np.asarray(views[1])
+        if exterior.shape != wrist.shape:
+            raise ValueError(
+                f"exterior/wrist shape mismatch: {exterior.shape} vs {wrist.shape}"
+            )
+        grid = np.concatenate([exterior, wrist], axis=1)
+        if grid.ndim != 3:
+            raise ValueError(f"expected HWC frame grid, got shape {grid.shape}")
+        frames, queue = self._episode(str(episode_id))
+        frames.append(grid)
+
+        if queue:
+            return queue, None
+        instruction = " ".join(str(instructions[0]).strip().split())
+        prompt = _LIBERO_PROMPT_TEMPLATE.format(instruction=instruction)
+        video = self._build_video(frames)
+        state_norm = self._state_stats.normalize(state)
+        state_norm = np.clip(state_norm, -1.0, 1.0)
+        if state_norm.size < self._max_state_dim:
+            pad = np.zeros(self._max_state_dim, dtype=np.float32)
+            pad[: state_norm.size] = state_norm
+            state_norm = pad
+        chunk = self._infer_model.predict(
+            video=video,
+            prompt=prompt,
+            negative_prompt=_DREAMZERO_NEGATIVE_PROMPT,
+            state=state_norm,
+        )
+        self._first_call = False
+        chunk = np.asarray(chunk, dtype=np.float32)
+        chunk = chunk.reshape(-1, chunk.shape[-1])
+        chunk = self._action_stats.unnormalize(chunk[:, : self._action_dim])
+        if self._binarize_gripper:
+            chunk[:, -1] = np.where(chunk[:, -1] > 0, 1.0, -1.0)
+        horizon_chunk = chunk[: self._action_horizon]
+        if horizon_chunk.shape[0] == 0:
+            raise RuntimeError("DreamZero predict returned an empty action chunk")
+        if horizon_chunk.shape[1] != self._action_dim:
+            raise ValueError(
+                f"DreamZero action dim {horizon_chunk.shape[1]} != expected {self._action_dim}"
+            )
+        return queue, horizon_chunk
+
+    def predict_action_chunk(
+        self,
+        images: list,
+        instructions: list,
+        state: Optional[np.ndarray] = None,
+        dataset_stats: Optional[Dict[str, Any]] = None,
+        episode_id: str = "default",
+        episode_step: int = 0,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Predict and return one full action chunk of shape ``(H, action_dim)``."""
+        del dataset_stats, episode_step, kwargs
+        queue, chunk = self._observe_and_generate_chunk(images, instructions, state, episode_id)
+        if chunk is not None:
+            return chunk
+        drained = np.asarray(list(queue), dtype=np.float32)
+        queue.clear()
+        return drained
+
     def predict_action(
         self,
         images: list,
@@ -248,60 +323,11 @@ class DreamZeroLiberoEvalModel:
         **kwargs: Any,
     ) -> np.ndarray:
         """One env step: observe, refill the chunk if needed, pop one action."""
-        if state is None:
-            raise ValueError("DreamZero LIBERO eval requires the 8D proprio state")
-        views = images[0] if images and isinstance(images[0], list) else images
-        if len(views) < 2:
-            raise ValueError("DreamZero LIBERO eval requires exterior + wrist views")
-        exterior, wrist = np.asarray(views[0]), np.asarray(views[1])
-        if exterior.shape != wrist.shape:
-            raise ValueError(
-                f"exterior/wrist shape mismatch: {exterior.shape} vs {wrist.shape}"
-            )
-        # Official grid: exterior left, wrist right (matches prompt text). The
-        # eval image transform (95% center crop) lives in the inference facade.
-        grid = np.concatenate([exterior, wrist], axis=1)
-        if grid.ndim != 3:
-            raise ValueError(f"expected HWC frame grid, got shape {grid.shape}")
-        frames, queue = self._episode(str(episode_id))
-        frames.append(grid)
-
-        if not queue:
-            # Match DreamTransform's whitespace cleaning before templating.
-            # (No lowercasing: the RLinf libero_sim template does not lowercase
-            # and LIBERO instructions are already lowercase.)
-            instruction = " ".join(str(instructions[0]).strip().split())
-            prompt = _LIBERO_PROMPT_TEMPLATE.format(instruction=instruction)
-            video = self._build_video(frames)
-            state_norm = self._state_stats.normalize(state)
-            state_norm = np.clip(state_norm, -1.0, 1.0)
-            # Training collator zero-pads proprio to ``max_state_dim``; the
-            # checkpoint's state projector expects the padded width.
-            if state_norm.size < self._max_state_dim:
-                pad = np.zeros(self._max_state_dim, dtype=np.float32)
-                pad[: state_norm.size] = state_norm
-                state_norm = pad
-            chunk = self._infer_model.predict(
-                video=video,
-                prompt=prompt,
-                negative_prompt=_DREAMZERO_NEGATIVE_PROMPT,
-                state=state_norm,
-            )
-            self._first_call = False
-            # (1, H, 32) normalized padded actions -> (H, 7) raw. The model
-            # denoises actions padded to ``max_action_dim`` (32); the first
-            # ``action_dim`` (7) columns carry the LIBERO action.
-            chunk = np.asarray(chunk, dtype=np.float32)
-            chunk = chunk.reshape(-1, chunk.shape[-1])
-            chunk = self._action_stats.unnormalize(chunk[:, : self._action_dim])
-            if self._binarize_gripper:
-                # Official dreamzero_policy.py: actions[..., -1] = >0 ? +1 : -1
-                # (LIBERO gripper: -1 open, +1 close).
-                chunk[:, -1] = np.where(chunk[:, -1] > 0, 1.0, -1.0)
-            for step in chunk[: self._action_horizon]:
+        del dataset_stats, episode_step, kwargs
+        queue, chunk = self._observe_and_generate_chunk(images, instructions, state, episode_id)
+        if chunk is not None:
+            for step in chunk:
                 queue.append(step)
-            if not queue:
-                raise RuntimeError("DreamZero predict returned an empty action chunk")
         action = queue.popleft()
         if action.shape[0] != self._action_dim:
             raise ValueError(

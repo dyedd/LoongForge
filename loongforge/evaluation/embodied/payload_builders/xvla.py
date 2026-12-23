@@ -131,7 +131,7 @@ def _euler_to_rot6d_interleaved(euler_xyz: np.ndarray) -> np.ndarray:
     return mat[:, :2].reshape(6).astype(np.float32)
 
 
-def _encode_ee6d(state_raw: Dict[str, Any], target_dim: int = 20) -> np.ndarray:
+def encode_ee6d(state_raw: Dict[str, Any], target_dim: int = 20) -> np.ndarray:
     """Build the 20D proprio X-VLA expects in ee6d state format for LIBERO.
 
     Layout: ``[eef_pos(3), rot6d(6), gripper(1)]`` padded to ``target_dim``
@@ -151,6 +151,9 @@ def _encode_ee6d(state_raw: Dict[str, Any], target_dim: int = 20) -> np.ndarray:
     state = np.zeros(target_dim, dtype=np.float32)
     state[: proprio.size] = proprio
     return state
+
+
+_encode_ee6d = encode_ee6d
 
 
 def _encode_axis_angle(state_raw: Dict[str, Any], target_dim: int = 20) -> np.ndarray:

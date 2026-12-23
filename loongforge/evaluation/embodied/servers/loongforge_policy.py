@@ -376,13 +376,18 @@ class GenericPredictActionPolicy:
     @staticmethod
     def _load_dataset_stats(path: str) -> Optional[Dict[str, Any]]:
         """Load dataset statistics passed to model predict_action calls."""
-        if not path:
-            return None
-        stats_path = Path(path).expanduser()
-        if not stats_path.exists():
-            raise FileNotFoundError(f"dataset statistics file not found: {path}")
-        with stats_path.open("r", encoding="utf-8") as f:
-            return json.load(f)
+        return load_dataset_stats(path)
+
+
+def load_dataset_stats(path: str) -> Optional[Dict[str, Any]]:
+    """Load dataset statistics JSON passed to embodied inference models."""
+    if not path:
+        return None
+    stats_path = Path(path).expanduser()
+    if not stats_path.exists():
+        raise FileNotFoundError(f"dataset statistics file not found: {path}")
+    with stats_path.open("r", encoding="utf-8") as f:
+        return json.load(f)
 
 
 def __getattr__(name):

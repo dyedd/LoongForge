@@ -43,6 +43,11 @@ class DreamZeroInferenceModel:
         self._device = device
         self._tokenizer = None
 
+    @property
+    def model(self) -> Any:
+        """Return the underlying DreamZero nn.Module."""
+        return self._model
+
     def _load_tokenizer(self):
         """Load the local tokenizer once for the inference process."""
         if self._tokenizer is None:

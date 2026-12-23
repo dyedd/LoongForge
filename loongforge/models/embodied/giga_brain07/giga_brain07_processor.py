@@ -2755,3 +2755,52 @@ class SampleGenerator:
         """Return nonzero ratios for modes that use subtask as input or
         target."""
         return {name: ratio for name, ratio in self.sample_ratios.items() if ratio > 0 and self.SAMPLE_BEHAVIORS[name][0]}
+
+
+def validate_and_select_giga_brain_stats(
+    statistics: dict[str, Any] | None,
+    *,
+    delta_mask: list[bool] | torch.Tensor,
+    max_action_dim: int,
+    embodiment_id: int,
+    use_quantiles: bool,
+    is_robot_moving: bool,
+    is_body_moving: bool,
+    mask_unsupervised_action_dims_for_noise: bool,
+    action_dim: int,
+) -> tuple[dict[str, dict[str, list[float]]], int | None]:
+    """Validate GigaBrain normalization statistics and motion action width before loading weights."""
+    if not statistics:
+        raise ValueError("GigaBrain requires dataset_statistics_path")
+    fields = statistics.get("norm_stats", statistics)
+    keys = ("q01", "q99") if use_quantiles else ("mean", "std")
+    selected: dict[str, dict[str, list[float]]] = {}
+    for field_name, width in (("observation.state", len(delta_mask)), ("action", max_action_dim)):
+        block = fields.get(field_name, {})
+        block = block.get(str(embodiment_id), block)
+        if not all(key in block for key in keys):
+            raise ValueError(f"GigaBrain requires {keys} for {field_name} and embodiment {embodiment_id}")
+        lower, upper = (torch.as_tensor(block[key], dtype=torch.float32) for key in keys)
+        if lower.ndim != 1 or lower.shape != upper.shape or not lower.numel():
+            raise ValueError(f"GigaBrain requires matching nonempty {keys} vectors for {field_name}")
+        if lower.numel() < width or not (lower.isfinite() & upper.isfinite()).all():
+            raise ValueError(f"GigaBrain requires at least {width} finite entries in each {field_name} vector")
+        if (upper < (lower if use_quantiles else 0)).any():
+            raise ValueError(f"Invalid GigaBrain normalization range for {field_name}")
+        selected[field_name] = {key: block[key] for key in keys}
+
+    layout = resolve_action_state_dim_layout(
+        delta_mask,
+        raw_action_dim=len(delta_mask),
+        raw_state_dim=len(delta_mask),
+        max_action_dim=max_action_dim,
+        is_robot_moving=is_robot_moving,
+        is_body_moving=is_body_moving,
+    )
+    sampled_dim = layout.action_supervised_dim if mask_unsupervised_action_dims_for_noise else None
+    expected_dim = sampled_dim if sampled_dim is not None else layout.full_action_dim
+    if action_dim != expected_dim:
+        raise ValueError(
+            f"GigaBrain requires action_dim={expected_dim} for the configured motion flags, got {action_dim}"
+        )
+    return selected, sampled_dim

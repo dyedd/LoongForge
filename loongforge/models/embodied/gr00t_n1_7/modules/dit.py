@@ -33,12 +33,21 @@ from diffusers.models.attention import Attention, FeedForward
 from diffusers.models.embeddings import SinusoidalPositionalEmbedding, TimestepEmbedding, Timesteps
 from torch import nn
 
+_SPARK_SM121_BY_DEVICE: dict[int, bool] = {}
+
+
 def _is_spark_sm121() -> bool:
     if not torch.cuda.is_available():
         return False
 
-    major, minor = torch.cuda.get_device_capability()
-    return (major, minor) == (12, 1)
+    device_index = torch.cuda.current_device()
+    cached = _SPARK_SM121_BY_DEVICE.get(device_index)
+    if cached is not None:
+        return cached
+    major, minor = torch.cuda.get_device_capability(device_index)
+    result = (major, minor) == (12, 1)
+    _SPARK_SM121_BY_DEVICE[device_index] = result
+    return result
 
 
 def _should_force_math_sdpa() -> bool:
@@ -276,8 +285,11 @@ class DiT(ModelMixin, ConfigMixin):
         positional_embeddings: str | None = "sinusoidal",
         interleave_self_attention=False,
         cross_attention_dim: int | None = None,
+        use_mixed_attention: bool = False,
     ):
         super().__init__()
+        if use_mixed_attention:
+            raise ValueError("GR00T DiT does not support mixed attention")
 
         self.attention_head_dim = attention_head_dim
         self.inner_dim = self.config.num_attention_heads * self.config.attention_head_dim
@@ -324,6 +336,8 @@ class DiT(ModelMixin, ConfigMixin):
         timestep: torch.LongTensor | None = None,
         encoder_attention_mask: torch.Tensor | None = None,
         return_all_hidden_states: bool = False,
+        attention_mask: torch.Tensor | None = None,
+        use_encoder_attention_mask: bool = False,
     ):
         """Forward pass of DiT with optional collection of per-layer hidden states."""
         # Encode timesteps
@@ -341,17 +355,17 @@ class DiT(ModelMixin, ConfigMixin):
             if idx % 2 == 1 and self.config.interleave_self_attention:
                 hidden_states = block(
                     hidden_states,
-                    attention_mask=None,
+                    attention_mask=attention_mask,
                     encoder_hidden_states=None,
-                    encoder_attention_mask=None,
+                    encoder_attention_mask=encoder_attention_mask if use_encoder_attention_mask else None,
                     temb=temb,
                 )
             else:
                 hidden_states = block(
                     hidden_states,
-                    attention_mask=None,
+                    attention_mask=attention_mask,
                     encoder_hidden_states=encoder_hidden_states,
-                    encoder_attention_mask=None,
+                    encoder_attention_mask=encoder_attention_mask if use_encoder_attention_mask else None,
                     temb=temb,
                 )
             all_hidden_states.append(hidden_states)
@@ -392,6 +406,8 @@ class AlternateVLDiT(DiT):
         return_all_hidden_states: bool = False,
         image_mask: torch.Tensor | None = None,
         backbone_attention_mask: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        use_encoder_attention_mask: bool = False,
     ):
         assert image_mask is not None, "Image mask is required"
 
@@ -419,7 +435,7 @@ class AlternateVLDiT(DiT):
                 # Self-attention blocks
                 hidden_states = block(
                     hidden_states,
-                    attention_mask=None,
+                    attention_mask=attention_mask,
                     encoder_hidden_states=None,
                     encoder_attention_mask=None,
                     temb=temb,
@@ -437,7 +453,7 @@ class AlternateVLDiT(DiT):
 
                 hidden_states = block(
                     hidden_states,
-                    attention_mask=None,
+                    attention_mask=attention_mask,
                     encoder_hidden_states=block_encoder_hidden_states,
                     encoder_attention_mask=curr_encoder_attention_mask,
                     temb=temb,
@@ -515,6 +531,7 @@ class SelfAttentionTransformer(ModelMixin, ConfigMixin):
         self,
         hidden_states: torch.Tensor,  # Shape: (B, T, D)
         return_all_hidden_states: bool = False,
+        attention_mask: torch.Tensor | None = None,
     ):
         """
         Forward pass through SelfAttentionTransformer.
@@ -532,7 +549,7 @@ class SelfAttentionTransformer(ModelMixin, ConfigMixin):
 
         # Process through transformer blocks
         for block in self.transformer_blocks:
-            hidden_states = block(hidden_states)
+            hidden_states = block(hidden_states, attention_mask=attention_mask)
             all_hidden_states.append(hidden_states)
 
         if return_all_hidden_states:

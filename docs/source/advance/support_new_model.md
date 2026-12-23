@@ -151,3 +151,30 @@ MODEL_CONFIG_REGISTRY = {
     },
 }
 ```
+
+## 4. Supporting Embodied Models and Tensor RL Protocol
+
+Embodied models run on the Torch engine and are registered under `TrainingEngine.TORCH` in `loongforge/models/catalog.py` together with `@register_model("<model_type>")` in `loongforge/models/embodied/registry.py`. Each family owns one YAML recipe under `configs/models/<family>/`, one model configuration dataclass in `loongforge/models/embodied/<family>/model_configuration_<family>.py`, and one data configuration dataclass in `loongforge/data/embodied/<family>/`.
+
+### 4.1 Native Tensor RL Protocol
+
+Models that implement native reinforcement-learning sampling, density replay, supervised training, or velocity prediction inherit from `RLPolicyMixin` in `loongforge/models/embodied/rl/interface.py`. The protocol operates strictly on prepared tensors in model space; environment formatting, gripper conventions, and algorithm state stay outside the model module.
+
+| Request | Result | Purpose |
+| --- | --- | --- |
+| `ObservationBatch` | `SampleResult` | Sample model-space actions and return detached replay records plus requested log-probabilities and values. |
+| `ReplayRequest` | `ReplayResult` | Recompute differentiable sample log-probabilities, values, or entropy from the recorded tensors. |
+| `SupervisedRequest` | `SupervisedResult` | Return a scalar loss retaining its autograd graph and model metrics. |
+| `VelocityRequest` | `VelocityResult` | Predict raw full-width model velocity at explicit integer diffusion timesteps. |
+
+Declare supported operations through `RLCapabilities(sample=..., replay=..., values=..., entropy=..., supervised=..., velocity=...)`, implement `from_rl_config(cls, config: RLModelConfig)`, and reuse `FlowRLReadout` in `loongforge/models/embodied/rl/readout.py` when implementing Flow-SDE policies.
+
+### 4.2 Compilation and Precision Declarations
+
+`RLPolicyMixin` exposes optional class attributes so distributed wrappers and compilers respect model-specific constraints:
+
+- `compile_block_types` and `rollout_compile_block_types`: specify module classes eligible for regional `torch.compile` during training and rollout.
+- `preserve_param_dtype`: set `True` when the model manages mixed parameter precision internally and must not be cast uniformly on device placement.
+- `preserve_forward_input_dtype`: return `True` when FSDP forward input casting must keep caller-authored floating-point dtypes intact.
+- `default_fp8_targets()` and `fp8_unsupported_reason()`: declare default FP8 conversion targets or explicit incompatibility reasons.
+- `post_fsdp_wrap(device=..., compute_dtype=...)`: validate that no meta parameters or buffers remain and finalize device-bound buffers after distributed wrapping.

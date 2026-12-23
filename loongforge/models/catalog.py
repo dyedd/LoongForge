@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import List
 
 
-_CONFIGS_DIR = Path(__file__).resolve().parents[2] / "configs" / "models"
+_PACKAGE_DIR = Path(__file__).resolve().parents[1]
+_CONFIGS_DIR = _PACKAGE_DIR / "configs" / "models"
+if not _CONFIGS_DIR.is_dir():
+    _CONFIGS_DIR = _PACKAGE_DIR.parent / "configs" / "models"
 
 
 class _BaseFamilies(object):

@@ -319,5 +319,11 @@ include = [
 packages = ["loongforge"]
 output-dir = "output/dist"
 
+[tool.hatch.build.targets.wheel.force-include]
+"configs/models" = "loongforge/configs/models"
+
 [tool.hatch.build.targets.sdist]
 output-dir = "output/dist"
+
+[tool.hatch.build.targets.sdist.force-include]
+"configs/models" = "configs/models"

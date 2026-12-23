@@ -5,12 +5,17 @@
 
 from __future__ import annotations
 
+import json
 import logging
-from typing import Any, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator, Protocol
 
 import torch
+import torch.nn.functional as functional
 from torch.utils.data import Dataset, Sampler
 from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
+from torchvision.transforms.v2 import functional as tvf
 
 from loongforge.data.embodied.dreamzero.transforms.dreamzero_collator import (
     DreamTransform,
@@ -155,7 +160,7 @@ class GlobalBatchShardSampler(Sampler[int]):
         self.set_epoch(int(state_dict.get("epoch", 0)))
 
 
-def _build_dreamzero_transforms(
+def build_dreamzero_transforms(
     *,
     modality_configs,
     image_height: int,
@@ -359,7 +364,7 @@ def build_dreamzero_dataset(model_cfg, data_cfg, training_args):
         raise ValueError("DreamZero requires --tokenizer-path for text tokenization")
     video_backend = training_args.video_backend or "decord"
     precomputed_cache_config = build_precomputed_cache_config(model_cfg)
-    transforms = _build_dreamzero_transforms(
+    transforms = build_dreamzero_transforms(
         modality_configs=modality_configs,
         image_height=int(data_cfg.image_height),
         image_width=int(data_cfg.image_width),
@@ -418,3 +423,218 @@ def build_dreamzero_dataset(model_cfg, data_cfg, training_args):
     train_dataset._dreamzero_sampler_cfg = data_cfg
     train_dataset._dreamzero_base_dataset = base_dataset
     return train_dataset
+
+
+# ---------------------------------------------------------------------------
+# Shared DreamZero LIBERO observation & Q99 preprocessing (data + eval + RL)
+# ---------------------------------------------------------------------------
+
+LIBERO_PROMPT_TEMPLATE: str = (
+    "A multi-view video shows that a robot {instruction} "
+    "The video is split into two horizontal views: the left view shows the "
+    "exterior camera and the right view shows the wrist camera. The robot {instruction}"
+)
+DREAMZERO_RUNTIME_EMBODIMENT_ID: int = 0
+
+
+class DreamZeroPromptTokenizer(Protocol):
+    """Minimal tokenizer protocol satisfied by Hugging Face AutoTokenizer."""
+
+    def __call__(
+        self,
+        text: list[str],
+        *,
+        return_tensors: str,
+        padding: str,
+        truncation: bool,
+        max_length: int,
+    ) -> dict[str, torch.Tensor]: ...
+
+
+@dataclass(kw_only=True, frozen=True)
+class DreamZeroQ99Stats:
+    """Per-dimension q01/q99 statistics for DreamZero state and action scaling."""
+
+    q01: torch.Tensor
+    q99: torch.Tensor
+
+    def normalize(self, values: torch.Tensor) -> torch.Tensor:
+        """Map raw values into [-1, 1] using q01/q99 bounds."""
+        q01 = self.q01.to(device=values.device, dtype=torch.float32)
+        q99 = self.q99.to(device=values.device, dtype=torch.float32)
+        if values.shape[-1] != q01.numel():
+            raise ValueError(f"q99 normalize expected width {q01.numel()}, got {values.shape[-1]}")
+        span = q99 - q01
+        raw = values.to(dtype=torch.float32)
+        safe_span = torch.where(span != 0, span, torch.ones_like(span))
+        scaled = 2.0 * (raw - q01) / safe_span - 1.0
+        return torch.where(span != 0, scaled, raw)
+
+    def unnormalize(self, values: torch.Tensor) -> torch.Tensor:
+        """Invert normalize back to raw environment units."""
+        q01 = self.q01.to(device=values.device, dtype=torch.float32)
+        q99 = self.q99.to(device=values.device, dtype=torch.float32)
+        if values.shape[-1] != q01.numel():
+            raise ValueError(f"q99 unnormalize expected width {q01.numel()}, got {values.shape[-1]}")
+        span = q99 - q01
+        raw = values.to(dtype=torch.float32)
+        restored = (raw + 1.0) / 2.0 * span + q01
+        return torch.where(span != 0, restored, raw)
+
+
+def _as_float_vector(raw: object, *, label: str) -> torch.Tensor:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"DreamZero metadata {label} must be a non-empty list of numbers")
+    values: list[float] = []
+    for item in raw:
+        if not isinstance(item, (int, float)) or isinstance(item, bool):
+            raise ValueError(f"DreamZero metadata {label} entries must be numeric")
+        values.append(float(item))
+    return torch.tensor(values, dtype=torch.float32)
+
+
+def load_dreamzero_q99_stats(
+    metadata_path: Path,
+    embodiment_tag: str,
+) -> tuple[DreamZeroQ99Stats, DreamZeroQ99Stats]:
+    """Load state and action q01/q99 statistics from DreamZero metadata.json."""
+    decoded: object = json.loads(metadata_path.read_text())
+    if not isinstance(decoded, dict):
+        raise ValueError(f"DreamZero metadata at {metadata_path} must be a JSON object")
+    entry = decoded.get(embodiment_tag)
+    if not isinstance(entry, dict):
+        raise ValueError(f"DreamZero metadata at {metadata_path} has no entry for {embodiment_tag!r}")
+    statistics = entry.get("statistics")
+    if not isinstance(statistics, dict):
+        raise ValueError(f"DreamZero metadata at {metadata_path} is missing statistics")
+    state_group = statistics.get("state")
+    action_group = statistics.get("action")
+    if not isinstance(state_group, dict) or not isinstance(action_group, dict):
+        raise ValueError(f"DreamZero metadata at {metadata_path} must define state and action statistics")
+    state_stats = state_group.get("state")
+    action_stats = action_group.get("actions")
+    if not isinstance(state_stats, dict) or not isinstance(action_stats, dict):
+        raise ValueError(f"DreamZero metadata at {metadata_path} must define state.state and action.actions")
+    return (
+        DreamZeroQ99Stats(
+            q01=_as_float_vector(state_stats.get("q01"), label="state.q01"),
+            q99=_as_float_vector(state_stats.get("q99"), label="state.q99"),
+        ),
+        DreamZeroQ99Stats(
+            q01=_as_float_vector(action_stats.get("q01"), label="action.q01"),
+            q99=_as_float_vector(action_stats.get("q99"), label="action.q99"),
+        ),
+    )
+
+
+def _normalize_camera_to_chw_float(image: torch.Tensor) -> torch.Tensor:
+    tensor = image.detach()
+    if tensor.ndim != 3:
+        raise ValueError(f"Expected 3D camera tensor [H,W,C] or [C,H,W], got shape {tuple(tensor.shape)}")
+    if tensor.shape[-1] == 3:
+        chw = tensor.permute(2, 0, 1)
+    elif tensor.shape[0] == 3:
+        chw = tensor
+    else:
+        raise ValueError(f"Camera tensor must have 3 channels, got shape {tuple(tensor.shape)}")
+    result = chw.to(dtype=torch.float32)
+    if not torch.is_floating_point(tensor) or float(result.max().item()) > 1.5:
+        return result.clamp(0.0, 255.0)
+    return (result * 255.0).clamp(0.0, 255.0)
+
+
+def _crop_and_resize_libero_view(view_chw: torch.Tensor) -> torch.Tensor:
+    _, height, width = view_chw.shape
+    cropped = tvf.center_crop(view_chw, [int(height * 0.95), int(width * 0.95)])
+    return tvf.resize(
+        cropped,
+        [height, width],
+        interpolation=tvf.InterpolationMode.BILINEAR,
+        antialias=True,
+    )
+
+
+def format_dreamzero_libero_prompt(instruction: str) -> str:
+    """Format a LIBERO instruction using the DreamZero exterior|wrist prompt template."""
+    return LIBERO_PROMPT_TEMPLATE.format(instruction=" ".join(instruction.strip().split()))
+
+
+@torch.no_grad()
+def encode_dreamzero_libero_observation(
+    *,
+    images: list[list[torch.Tensor]],
+    instructions: list[str],
+    state: torch.Tensor,
+    tokenizer: DreamZeroPromptTokenizer,
+    text_len: int,
+    target_height: int,
+    target_width: int,
+    max_state_dim: int,
+    state_stats: DreamZeroQ99Stats | None = None,
+) -> dict[str, torch.Tensor]:
+    """Batch-encode LIBERO views (95% crop + exterior|wrist mosaic), prompts, and q99 state."""
+    batch_size = len(instructions)
+    if batch_size == 0 or len(images) != batch_size or state.shape[0] != batch_size:
+        raise ValueError("Observation images, instructions, and state must share a non-empty batch axis")
+
+    grids: list[torch.Tensor] = []
+    for views in images:
+        if len(views) < 2:
+            raise ValueError("DreamZero LIBERO observation requires exterior and wrist camera views")
+        exterior = _crop_and_resize_libero_view(_normalize_camera_to_chw_float(views[0]))
+        wrist = _crop_and_resize_libero_view(_normalize_camera_to_chw_float(views[1]))
+        if exterior.shape != wrist.shape:
+            raise ValueError(f"Exterior/wrist camera shape mismatch: {tuple(exterior.shape)} vs {tuple(wrist.shape)}")
+        grid = torch.cat((exterior, wrist), dim=2)
+        resized = functional.interpolate(
+            grid.unsqueeze(0),
+            size=(target_height, target_width),
+            mode="bilinear",
+            align_corners=False,
+        )[0]
+        grids.append(resized.permute(1, 2, 0).clamp(0.0, 255.0).to(dtype=torch.uint8))
+    video = torch.stack(grids, dim=0).unsqueeze(1)
+
+    prompts = [format_dreamzero_libero_prompt(instruction) for instruction in instructions]
+    tokenized = tokenizer(
+        prompts,
+        return_tensors="pt",
+        padding="max_length",
+        truncation=True,
+        max_length=text_len,
+    )
+
+    raw_state = state.detach().to(dtype=torch.float32)
+    if raw_state.ndim == 3:
+        raw_state = raw_state[:, -1]
+    if raw_state.ndim != 2:
+        raise ValueError(f"Expected 2D or 3D observation state, got shape {tuple(state.shape)}")
+    if state_stats is not None:
+        normalized_state = state_stats.normalize(raw_state).clamp(-1.0, 1.0)
+    else:
+        normalized_state = raw_state
+    if normalized_state.shape[-1] > max_state_dim:
+        raise ValueError(f"Observation state width {normalized_state.shape[-1]} exceeds max_state_dim {max_state_dim}")
+    if normalized_state.shape[-1] < max_state_dim:
+        normalized_state = functional.pad(normalized_state, (0, max_state_dim - normalized_state.shape[-1]))
+
+    return {
+        "images": video,
+        "text": tokenized["input_ids"].to(dtype=torch.long),
+        "text_attention_mask": tokenized["attention_mask"].to(dtype=torch.long),
+        "state": normalized_state.unsqueeze(1),
+        "embodiment_id": torch.full((batch_size,), DREAMZERO_RUNTIME_EMBODIMENT_ID, dtype=torch.long),
+    }
+
+
+def decode_dreamzero_q99_actions(
+    actions: torch.Tensor,
+    *,
+    output_action_chunks: int,
+    env_action_dim: int,
+    action_stats: DreamZeroQ99Stats | None = None,
+) -> torch.Tensor:
+    """Slice active DreamZero action dimensions and invert q99 normalization."""
+    sliced = actions[:, :output_action_chunks, :env_action_dim].detach().float()
+    decoded = action_stats.unnormalize(sliced) if action_stats is not None else sliced.clone()
+    return decoded.to(device=actions.device, dtype=torch.float32)

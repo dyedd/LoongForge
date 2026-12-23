@@ -24,9 +24,12 @@ import contextlib
 import json
 import logging
 import os
+import re
 import warnings
 from pathlib import Path
-from typing import Any, Dict, Iterable, Tuple
+from typing import Any, Dict, Iterable, Protocol, Tuple
+
+from pydantic import JsonValue
 
 import numpy as np
 from PIL import Image
@@ -44,7 +47,21 @@ from loongforge.data.embodied.gr00t_n1_6.transforms.utils import (
     EMBODIMENT_STAT_CONFIGS,
     EMBODIMENT_TAG_TO_PROJECTOR_INDEX,
     MODALITY_CONFIGS,
+    build_image_transformations_albumentations as build_image_transformations_without_letter_box,
     convert_lerobot_stats_to_processor_format,
+)
+from loongforge.models.embodied.gr00t.action_head import Gr00tRLActionHead, Gr00tRLHooks, gr00t_network_options
+from loongforge.models.embodied.rl.interface import (
+    FP8Targets,
+    ObservationBatch,
+    ReplayRequest,
+    ReplayResult,
+    SampleResult,
+    SupervisedRequest,
+    SupervisedResult,
+    TensorBatch,
+    VelocityRequest,
+    VelocityResult,
 )
 from loongforge.models.embodied.registry import register_model
 
@@ -60,6 +77,10 @@ from .modules.embodiment_mlp import (
     MultiEmbodimentActionEncoder,
 )
 
+
+class _ModelInputBatch(Protocol):
+    def to_model_inputs(self) -> Dict[str, Any]: ...
+
 warnings.filterwarnings("ignore", message="torch.get_autocast_gpu_dtype", category=DeprecationWarning)
 
 logger = logging.getLogger(__name__)
@@ -71,7 +92,7 @@ def _is_cuda_capturing() -> bool:
     return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
 
 
-class Gr00tN1d6ActionHead(nn.Module):
+class Gr00tN1d6ActionHead(Gr00tRLActionHead):
     """Action head component for flow matching diffusion policy."""
 
     supports_gradient_checkpointing = True
@@ -89,22 +110,21 @@ class Gr00tN1d6ActionHead(nn.Module):
         # Keep module construction order aligned with LeRobot. Some of these
         # initial weights are overwritten by the checkpoint, but their
         # initialization still advances the CPU RNG used later by Beta.sample().
+        diffusion_model_options = gr00t_network_options(config.diffusion_model_cfg)
+        diffusion_model_options.setdefault("cross_attention_dim", config.backbone_embedding_dim)
         if config.use_alternate_vl_dit:
             self.model = AlternateVLDiT(
-                **config.diffusion_model_cfg,
-                cross_attention_dim=config.backbone_embedding_dim,
+                **diffusion_model_options,
                 attend_text_every_n_blocks=config.attend_text_every_n_blocks,
             )
             print("Using AlternateVLDiT for diffusion model")
         else:
-            self.model = DiT(
-                **config.diffusion_model_cfg, cross_attention_dim=config.backbone_embedding_dim
-            )
+            self.model = DiT(**diffusion_model_options)
             print("Using DiT for diffusion model")
 
         self.state_encoder = CategorySpecificMLP(
             num_categories=config.max_num_embodiments,
-            input_dim=config.max_state_dim,
+            input_dim=config.max_state_dim * config.state_history_length,
             hidden_dim=self.hidden_size,
             output_dim=self.input_embedding_dim,
         )
@@ -121,9 +141,7 @@ class Gr00tN1d6ActionHead(nn.Module):
             output_dim=self.action_dim,
         )
 
-        self.vlln = (
-            nn.LayerNorm(config.backbone_embedding_dim) if config.use_vlln else nn.Identity()
-        )
+        self.vlln = nn.LayerNorm(config.backbone_embedding_dim) if config.use_vlln else nn.Identity()
 
         if config.add_pos_embed:
             self.position_embedding = nn.Embedding(config.max_seq_len, self.input_embedding_dim)
@@ -208,6 +226,8 @@ class Gr00tN1d6ActionHead(nn.Module):
                     self.position_embedding.eval()
             if not self.tune_diffusion_model:
                 self.model.eval()
+            if not self.tune_vlln:
+                self.vlln.eval()
 
     def sample_time(self, batch_size, device, dtype):
         """
@@ -254,7 +274,12 @@ class Gr00tN1d6ActionHead(nn.Module):
         backbone_output["backbone_features"] = backbone_features
         return backbone_output
 
-    def forward(self, backbone_output: BatchFeature, action_input: BatchFeature) -> BatchFeature:
+    def forward(
+        self,
+        backbone_output: BatchFeature,
+        action_input: BatchFeature,
+        request: ObservationBatch | ReplayRequest | VelocityRequest | None = None,
+    ) -> BatchFeature | SampleResult | ReplayResult | VelocityResult:
         """
         Forward pass through the action head.
 
@@ -273,6 +298,8 @@ class Gr00tN1d6ActionHead(nn.Module):
                 - loss: action prediction loss
         """
         # Set frozen modules to eval mode
+        if request is not None:
+            return self.forward_rl(backbone_output, action_input, request)
         self.set_frozen_modules_to_eval_mode()
 
         backbone_output = self.process_backbone_output(backbone_output)
@@ -334,13 +361,13 @@ class Gr00tN1d6ActionHead(nn.Module):
         # The state encoder expects 3D input [B, T, state_dim]
         if state.ndim == 2:
             state = state.unsqueeze(1)  # [B, state_dim] -> [B, 1, state_dim]
+        if self.config.state_history_length > 1:
+            state = state.reshape(state.shape[0], 1, -1)
         state_features = self.state_encoder(state, embodiment_id)
 
         # Apply state dropout during training
         if self.state_dropout_prob > 0:
-            do_dropout = (
-                torch.rand(state_features.shape[0], device=state_features.device) < self.state_dropout_prob
-            )
+            do_dropout = torch.rand(state_features.shape[0], device=state_features.device) < self.state_dropout_prob
             do_dropout = do_dropout[:, None, None].to(dtype=state_features.dtype)
             state_features = state_features * (1 - do_dropout) + self.mask_token * do_dropout
 
@@ -415,11 +442,7 @@ class Gr00tN1d6ActionHead(nn.Module):
             # Expand image_mask and backbone_attention_mask if needed
             if image_mask is not None and image_mask.shape[0] == 1 and sa_batch_size > 1:
                 image_mask = image_mask.expand(sa_batch_size, -1)
-            if (
-                backbone_attention_mask is not None and
-                backbone_attention_mask.shape[0] == 1 and
-                sa_batch_size > 1
-            ):
+            if backbone_attention_mask is not None and backbone_attention_mask.shape[0] == 1 and sa_batch_size > 1:
                 backbone_attention_mask = backbone_attention_mask.expand(sa_batch_size, -1)
             model_output, _ = self.model(
                 hidden_states=sa_embs,
@@ -576,7 +599,10 @@ class Gr00tN1d6(nn.Module):
         """
         state_encoder = self.action_head.state_encoder
         if hasattr(state_encoder, "layer1") and hasattr(state_encoder.layer1, "W"):
-            checkpoint_state_dim = int(state_encoder.layer1.W.shape[1])
+            encoder_state_width = int(state_encoder.layer1.W.shape[1])
+            if encoder_state_width % self.config.state_history_length:
+                raise ValueError("Checkpoint state encoder width must be divisible by state_history_length")
+            checkpoint_state_dim = encoder_state_width // self.config.state_history_length
             if checkpoint_state_dim != self.config.max_state_dim:
                 logging.warning(
                     f"Checkpoint expects max_state_dim={checkpoint_state_dim}, "
@@ -825,6 +851,9 @@ class Gr00tN1d6(nn.Module):
             inputs.update(prep)
 
 
+        pixels = inputs.get("pixel_values")
+        if isinstance(pixels, torch.Tensor) and pixels.ndim == 6:
+            inputs["pixel_values"] = pixels.flatten(0, 1)
         backbone_inputs = self.backbone.prepare_input(inputs)
         action_inputs = self.action_head.prepare_input(inputs)
 
@@ -854,7 +883,9 @@ class Gr00tN1d6(nn.Module):
 
         return backbone_inputs, action_inputs
 
-    def forward(self, inputs: dict) -> BatchFeature:
+    def forward(
+        self, inputs: TensorBatch | ObservationBatch | ReplayRequest | SupervisedRequest | VelocityRequest
+    ) -> BatchFeature | SampleResult | ReplayResult | VelocityResult:
         """
         Forward pass through the complete model.
 
@@ -866,6 +897,12 @@ class Gr00tN1d6(nn.Module):
         Returns:
             BatchFeature containing loss and other outputs
         """
+        if isinstance(inputs, (ObservationBatch, ReplayRequest, VelocityRequest)):
+            backbone_inputs, action_inputs = self.prepare_input(dict(inputs.inputs))
+            backbone_outputs = self.backbone(backbone_inputs)
+            return self.action_head(backbone_outputs, action_inputs, inputs)
+        if isinstance(inputs, SupervisedRequest):
+            inputs = inputs.inputs
         # Pad / truncate state and action to the dims the checkpoint expects
         inputs = self._pad_inputs_to_checkpoint_dims(inputs)
         # Prepare inputs for backbone and action head
@@ -894,8 +931,16 @@ class Gr00tN1d6(nn.Module):
 
 
 @register_model("Gr00tN1d6")
-class GrootN1d6Policy(nn.Module):
+class GrootN1d6Policy(Gr00tRLHooks, nn.Module):
     """GR00T-N1.6 policy implementation for the embodied trainer."""
+
+    model_configuration_type = GrootN1d6ModelConfig
+
+    @classmethod
+    def load_rl_processor_options(cls, checkpoint_path: Path) -> dict[str, JsonValue] | None:
+        from loongforge.data.embodied.gr00t_n1_6.transforms.gr00t_collator import load_gr00t_n1_6_processor_options
+
+        return load_gr00t_n1_6_processor_options(checkpoint_path)
 
     def __init__(self, config: GrootN1d6ModelConfig):
         super().__init__()
@@ -923,6 +968,10 @@ class GrootN1d6Policy(nn.Module):
         self.action_horizon = len(self.modality_config["action"].delta_indices)
         self.action_dim = int(config.action_dim)
         self.native_action_dim = int(config.action_dim)
+        self._predict_action_apply_sincos_state_encoding = False
+        self._predict_action_use_relative_action = True
+        self._predict_action_use_percentiles = False
+        self._predict_action_clip_outliers = True
         self._predict_action_initialized = False
         self._predict_action_validation_zero_state = False
         self._predict_action_use_bf16 = bool(config.use_bf16)
@@ -932,7 +981,7 @@ class GrootN1d6Policy(nn.Module):
         self._predict_action_processor_cache: dict[str, StateActionProcessor] = {}
 
     @staticmethod
-    def default_fp8_targets() -> Dict[str, Any]:
+    def default_fp8_targets() -> FP8Targets:
         """Convert the action DiT blocks while preserving projection heads."""
         return {
             "module_patterns": ["model.action_head.model.transformer_blocks"],
@@ -956,12 +1005,17 @@ class GrootN1d6Policy(nn.Module):
         """Instantiate a policy from a pretrained checkpoint."""
         return cls(GrootN1d6ModelConfig.from_config(cfg))
 
-    def forward(self, batch) -> Dict[str, torch.Tensor]:
+    def forward(
+        self, batch: _ModelInputBatch | ObservationBatch | ReplayRequest | SupervisedRequest | VelocityRequest
+    ) -> tuple[torch.Tensor, Dict[str, torch.Tensor]] | SampleResult | ReplayResult | SupervisedResult | VelocityResult:
         """Forward pass through the policy."""
+        if isinstance(batch, (ObservationBatch, ReplayRequest, SupervisedRequest, VelocityRequest)):
+            use_bf16 = self._predict_action_use_bf16 and self.model.device.type == "cuda"
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                return self.forward_request(batch)
         if not hasattr(batch, "to_model_inputs"):
             raise TypeError(
-                "GrootN1d6Policy.forward expects a batch with to_model_inputs(), "
-                f"got {type(batch).__name__}"
+                f"GrootN1d6Policy.forward expects a batch with to_model_inputs(), got {type(batch).__name__}"
             )
         outputs = self.model(batch.to_model_inputs())
         loss = outputs.get("loss", None)
@@ -1018,13 +1072,24 @@ class GrootN1d6Policy(nn.Module):
         # this before building vlm_content so callers only need to supply the
         # env's native camera image (matching Gr00tPolicy.get_action, where the
         # processor performs this step internally).
-        _, self._predict_action_eval_image_transform = build_image_transformations_albumentations(
-            None,  # image_target_size
-            None,  # image_crop_size
-            None,  # random_rotation_angle
-            None,  # color_jitter_params
-            256,  # shortest_image_edge
-            0.95,  # crop_fraction
+        processing = self.config.processor_config
+        image_transform_builder = (
+            build_image_transformations_without_letter_box
+            if processing.letter_box_transform is False
+            else build_image_transformations_albumentations
+        )
+        _, self._predict_action_eval_image_transform = image_transform_builder(
+            processing.image_target_size,  # image_target_size
+            processing.image_crop_size,  # image_crop_size
+            processing.random_rotation_angle,  # random_rotation_angle
+            processing.color_jitter_params,  # color_jitter_params
+            processing.shortest_image_edge
+            if processing.shortest_image_edge is not None or processing.image_target_size is not None
+            else 256,  # shortest_image_edge
+            processing.crop_fraction
+            if processing.crop_fraction is not None
+            or processing.image_target_size is not None and processing.image_crop_size is not None
+            else 0.95,  # crop_fraction
         )
         self._predict_action_initialized = True
         self.eval()
@@ -1080,10 +1145,13 @@ class GrootN1d6Policy(nn.Module):
 
         device = model.device
         autocast_enabled = self._predict_action_use_bf16 and device.type == "cuda"
-        with torch.no_grad(), torch.autocast(
-            device_type=device.type,
-            dtype=torch.bfloat16,
-            enabled=autocast_enabled,
+        with (
+            torch.no_grad(),
+            torch.autocast(
+                device_type=device.type,
+                dtype=torch.bfloat16,
+                enabled=autocast_enabled,
+            ),
         ):
             backbone_output = model.backbone(backbone_inputs)
             backbone_output = action_head.process_backbone_output(backbone_output)
@@ -1328,13 +1396,15 @@ class GrootN1d6Policy(nn.Module):
         return instruction_list
 
     @staticmethod
-    def _build_vlm_content(images: Iterable[Image.Image], instruction: str) -> dict[str, Any]:
+    def _build_vlm_content(
+        images: Iterable[Image.Image], instruction: str, *, formalize_language: bool = False
+    ) -> dict[str, Any]:
         pil_images = [image.convert("RGB") for image in images]
         conversation = [
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": instruction},
+                    {"type": "text", "text": re.sub(r"[^\w\s]", "", instruction.lower()) if formalize_language else instruction},
                     *[{"type": "image", "image": image} for image in pil_images],
                 ],
             }
@@ -1377,8 +1447,10 @@ class GrootN1d6Policy(nn.Module):
         processor = StateActionProcessor(
             modality_configs={self.embodiment_tag: self.modality_config},
             statistics=statistics,
-            apply_sincos_state_encoding=False,
-            use_relative_action=True,
+            use_percentiles=self._predict_action_use_percentiles,
+            clip_outliers=self._predict_action_clip_outliers,
+            apply_sincos_state_encoding=self._predict_action_apply_sincos_state_encoding,
+            use_relative_action=self._predict_action_use_relative_action,
         )
         processor.eval()
         return processor

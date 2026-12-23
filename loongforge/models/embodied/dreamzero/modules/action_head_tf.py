@@ -1451,6 +1451,267 @@ class WANPolicyHead(ActionHead):
         return BatchFeature(data={"action_pred": latents_action, "video_pred": output.transpose(1, 2)})
 
     # ------------------------------------------------------------------
+    # Stateless RL helpers (batched rollout & differentiable replay)
+    # ------------------------------------------------------------------
+    def _text_encoder_uses_fsdp(self) -> bool:
+        try:
+            from torch.distributed.fsdp import FSDPModule
+            from torch.distributed.tensor import DTensor
+        except ImportError:
+            return False
+        if any(isinstance(module, FSDPModule) for module in self.text_encoder.modules()):
+            return True
+        return any(isinstance(parameter, DTensor) for parameter in self.text_encoder.parameters())
+
+    def _needs_cross_rank_prompt_sync(self) -> bool:
+        if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
+            return False
+        return self._text_encoder_uses_fsdp()
+
+    def _max_missing_prompt_count(self, local_missing_count: int, device: torch.device) -> int:
+        if not self._needs_cross_rank_prompt_sync():
+            return local_missing_count
+        sync_device = device
+        if sync_device.type == "cpu" and torch.cuda.is_available():
+            sync_device = torch.device(self._device)
+        missing_tensor = torch.tensor(local_missing_count, device=sync_device, dtype=torch.int64)
+        dist.all_reduce(missing_tensor, op=dist.ReduceOp.MAX)
+        return int(missing_tensor.item())
+
+    def _mask_rl_prompt_embeddings(
+        self,
+        prompt_embeddings: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        masked = prompt_embeddings.clone().to(dtype=dtype)
+        for batch_index, length in enumerate(seq_lens.tolist()):
+            masked[batch_index, int(length) :] = 0
+        return masked
+
+    @torch.no_grad()
+    def encode_rl_prompt(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Encode RL prompts by incrementally running UMT5 only on unique cache misses."""
+        input_ids = input_ids.to(device=device)
+        attention_mask = attention_mask.to(device=device)
+        seq_lens = self._prompt_seq_lens(attention_mask)
+        cache_mode = self._prompt_emb_cache_mode()
+        if cache_mode is None:
+            self.text_encoder.eval()
+            with torch.amp.autocast(
+                device_type=device.type,
+                dtype=dtype,
+                enabled=device.type == "cuda" and dtype != torch.float32,
+            ):
+                prompt_raw = self.text_encoder(input_ids, attention_mask).to(dtype=dtype)
+            return self._mask_rl_prompt_embeddings(prompt_raw, seq_lens, dtype=dtype)
+
+        input_ids_cpu = input_ids.detach().to(device="cpu").contiguous()
+        attention_mask_cpu = attention_mask.detach().to(device="cpu").contiguous()
+        batch_size = int(input_ids.shape[0])
+        keys: list[bytes] = []
+        missing_key_to_row: dict[bytes, int] = {}
+        for row_index in range(batch_size):
+            key = _dreamzero_prompt_emb_cache_key(
+                input_ids_cpu[row_index],
+                attention_mask_cpu[row_index],
+            )
+            keys.append(key)
+            if key in self._dreamzero_prompt_emb_cache:
+                self._dreamzero_prompt_emb_cache.move_to_end(key)
+                self._dreamzero_prompt_emb_cache_hits += 1
+            else:
+                self._dreamzero_prompt_emb_cache_misses += 1
+                if key not in missing_key_to_row:
+                    missing_key_to_row[key] = row_index
+
+        local_missing_count = len(missing_key_to_row)
+        max_missing = self._max_missing_prompt_count(local_missing_count, device)
+        fresh_entries: dict[bytes, torch.Tensor] = {}
+
+        if max_missing > 0:
+            if local_missing_count > 0:
+                miss_keys = list(missing_key_to_row.keys())
+                miss_rows = torch.tensor(
+                    list(missing_key_to_row.values()),
+                    device=device,
+                    dtype=torch.long,
+                )
+                miss_input_ids = input_ids.index_select(0, miss_rows)
+                miss_attention_mask = attention_mask.index_select(0, miss_rows)
+            else:
+                # Run one placeholder row so FSDP2 AllGather call counts stay identical across ranks.
+                miss_keys = []
+                miss_input_ids = input_ids[:1]
+                miss_attention_mask = attention_mask[:1]
+
+            self.text_encoder.eval()
+            with torch.amp.autocast(
+                device_type=device.type,
+                dtype=dtype,
+                enabled=device.type == "cuda" and dtype != torch.float32,
+            ):
+                encoded_missing = self.text_encoder(miss_input_ids, miss_attention_mask).to(dtype=dtype)
+
+            if miss_keys:
+                max_entries = self._prompt_emb_cache_max_entries()
+                for key, emb in zip(miss_keys, encoded_missing.detach(), strict=True):
+                    fresh_entries[key] = emb
+                    stored = (
+                        emb.to(device="cpu", dtype=dtype, copy=True)
+                        if cache_mode == "cpu"
+                        else emb.to(dtype=dtype, copy=True)
+                    )
+                    self._dreamzero_prompt_emb_cache[key] = stored
+                    self._dreamzero_prompt_emb_cache.move_to_end(key)
+                while len(self._dreamzero_prompt_emb_cache) > max_entries:
+                    self._dreamzero_prompt_emb_cache.popitem(last=False)
+
+        assembled = torch.stack(
+            [
+                fresh_entries[key].to(device=device, dtype=dtype, non_blocking=True)
+                if key in fresh_entries
+                else self._dreamzero_prompt_emb_cache[key].to(device=device, dtype=dtype, non_blocking=True)
+                for key in keys
+            ],
+            dim=0,
+        )
+        return self._mask_rl_prompt_embeddings(assembled, seq_lens, dtype=dtype)
+
+    @torch.no_grad()
+    def encode_rl_conditioning(
+        self,
+        images: torch.Tensor,
+        text: torch.Tensor,
+        text_attention_mask: torch.Tensor,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode single-frame RL observations into VAE latent, CLIP features, and T5 embeddings."""
+        self._device = device
+        self.set_frozen_modules_to_eval_mode()
+        videos = images.to(device=device)
+        if videos.ndim == 4:
+            videos = videos.unsqueeze(1)
+        videos = rearrange(videos, "b t h w c -> b c t h w")
+        if videos.dtype == torch.uint8:
+            videos = videos.float() / 255.0
+            batch_size, channels, num_frames, height, width = videos.shape
+            videos = videos.permute(0, 2, 1, 3, 4).reshape(batch_size * num_frames, channels, height, width)
+            videos = self.normalize_video(videos)
+            videos = videos.reshape(batch_size, num_frames, channels, height, width).permute(0, 2, 1, 3, 4)
+        videos = videos.to(dtype=dtype)
+
+        target_h = self.config.target_video_height
+        target_w = self.config.target_video_width
+        if target_h is not None and target_w is not None:
+            batch_size, channels, num_frames, height, width = videos.shape
+            if (height, width) != (target_h, target_w):
+                videos = torch.nn.functional.interpolate(
+                    videos.reshape(batch_size * num_frames, channels, height, width),
+                    size=(target_h, target_w),
+                    mode="bilinear",
+                    align_corners=False,
+                ).reshape(batch_size, channels, num_frames, target_h, target_w)
+
+        first_frame = videos[:, :, :1]
+        prompt_embs = self.encode_rl_prompt(text, text_attention_mask, device=device, dtype=dtype)
+        with torch.amp.autocast(
+            device_type=device.type,
+            dtype=dtype,
+            enabled=device.type == "cuda" and dtype != torch.float32,
+        ):
+            clip_input = first_frame.transpose(1, 2)
+            clip_feas = self.image_encoder.encode_image(clip_input).to(device=device, dtype=dtype)
+            first_frame_latent = self.vae.encode(
+                first_frame,
+                tiled=self.tiled,
+                tile_size=(self.tile_size_height, self.tile_size_width),
+                tile_stride=(self.tile_stride_height, self.tile_stride_width),
+            ).to(device=device, dtype=dtype)
+        return first_frame_latent, clip_feas, prompt_embs
+
+    def warmup_frame0_kv_cache(
+        self,
+        first_frame_latent: torch.Tensor,
+        prompt_embs: torch.Tensor,
+        clip_feas: torch.Tensor,
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """Run Frame-0 DiT warm-up with local KV caches (differentiable when grad is enabled)."""
+        batch_size = first_frame_latent.shape[0]
+        device = first_frame_latent.device
+        dtype = first_frame_latent.dtype
+        num_heads = self.model.num_heads
+        head_dim = self.model.dim // num_heads
+        empty_kv_cache: list[torch.Tensor] = [
+            torch.zeros((2, batch_size, 0, num_heads, head_dim), dtype=dtype, device=device)
+            for _ in range(self.model.num_layers)
+        ]
+        frame_seqlen = (first_frame_latent.shape[3] // 2) * (first_frame_latent.shape[4] // 2)
+        timestep = torch.zeros((batch_size, 1), device=device, dtype=torch.int64)
+        _, _, updated_kv_caches, hidden_states = self.model(
+            first_frame_latent,
+            timestep,
+            action=None,
+            timestep_action=None,
+            state=None,
+            embodiment_id=None,
+            context=prompt_embs,
+            seq_len=frame_seqlen,
+            y=None,
+            clip_feature=clip_feas,
+            kv_cache=empty_kv_cache,
+            crossattn_cache=None,
+            current_start_frame=0,
+            return_hidden_states=True,
+        )
+        return updated_kv_caches, hidden_states
+
+    def predict_rl_velocity_step(
+        self,
+        *,
+        noisy_video: torch.Tensor,
+        noisy_action: torch.Tensor,
+        timestep_video: torch.Tensor,
+        timestep_action: torch.Tensor,
+        state: torch.Tensor,
+        embodiment_id: torch.Tensor,
+        prompt_embs: torch.Tensor,
+        clip_feas: torch.Tensor,
+        kv_cache: list[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Predict joint video and action velocities against a read-only Frame-0 KV cache."""
+        video_input = noisy_video.transpose(1, 2)
+        frame_seqlen = (video_input.shape[3] // 2) * (video_input.shape[4] // 2)
+        seq_len = video_input.shape[2] * frame_seqlen
+        video_velocity, action_velocity, _ = self.model(
+            video_input,
+            timestep_video,
+            action=noisy_action,
+            timestep_action=timestep_action,
+            state=state,
+            embodiment_id=embodiment_id,
+            context=prompt_embs,
+            seq_len=seq_len,
+            y=None,
+            clip_feature=clip_feas,
+            kv_cache=kv_cache,
+            crossattn_cache=None,
+            current_start_frame=1,
+        )
+        assert action_velocity is not None
+        return video_velocity.transpose(1, 2), action_velocity
+
+    # ------------------------------------------------------------------
     # Properties
     # ------------------------------------------------------------------
     @property

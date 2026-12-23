@@ -3,7 +3,13 @@
 
 """LoongForge Embodied Model - Unified model building entry point."""
 
+from loongforge.models.embodied.registry import MODEL_REGISTRY, build_model, build_rl_model, register_model
+from loongforge.models.embodied.rl.interface import RLPolicyMixin
 
-from loongforge.models.embodied.registry import MODEL_REGISTRY, register_model, build_model
-
-__all__ = ["build_model", "register_model", "MODEL_REGISTRY"]
+__all__ = [
+    "build_model",
+    "build_rl_model",
+    "register_model",
+    "MODEL_REGISTRY",
+    "RLPolicyMixin",
+]

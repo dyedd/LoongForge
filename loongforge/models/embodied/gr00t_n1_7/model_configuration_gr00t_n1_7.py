@@ -8,9 +8,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import os
-from typing import Any, Dict
+from typing import Any
+
+from pydantic import JsonValue
+
+from loongforge.models.embodied.gr00t.config import Gr00tNetworkValue, Gr00tProcessingConfig
 
 
 _DEFAULT_BACKBONE = "nvidia/Cosmos-Reason2-2B"
@@ -22,6 +26,12 @@ class GrootN1d7Config:
     """Single flat config object consumed by model, data, and trainer code."""
 
     model_type: str = "Gr00tN1d7"
+    checkpoint_metadata: dict[str, JsonValue] = field(default_factory=dict, metadata={"omegaconf_ignore": True})
+    """HF configuration and training provenance retained from the checkpoint."""
+    processor_config: Gr00tProcessingConfig = field(
+        default_factory=Gr00tProcessingConfig, metadata={"omegaconf_ignore": True}
+    )
+    """Resolved observation normalization, image transforms, and action decoding options."""
     base_model_path: str = _DEFAULT_BASE_MODEL
     model_name: str = _DEFAULT_BACKBONE
     backbone_model_type: str = "qwen"
@@ -41,6 +51,9 @@ class GrootN1d7Config:
     max_state_dim: int = 132
     max_action_dim: int = 132
     action_horizon: int = 40
+    # Exclude padded action dimensions and horizon tokens from the action head end to end.
+    # None defers to the action head, which resolves it to False for a checkpoint without the field.
+    strict_action_padding_mask: bool | None = None
     hidden_size: int = 1024
     input_embedding_dim: int = 1536
     state_history_length: int = 1
@@ -48,10 +61,13 @@ class GrootN1d7Config:
     add_pos_embed: bool = True
     attn_dropout: float = 0.2
     use_vlln: bool = True
+    # Keep left-padded VL tokens out of the action head attention. None defers to the action
+    # head, which resolves it to False for a checkpoint without the field.
+    strict_vl_padding_mask: bool | None = None
     max_seq_len: int = 1024
     use_alternate_vl_dit: bool = True
     attend_text_every_n_blocks: int = 2
-    diffusion_model_cfg: Dict[str, Any] = field(
+    diffusion_model_cfg: dict[str, Gr00tNetworkValue] = field(
         default_factory=lambda: {
             "positional_embeddings": None,
             "num_layers": 32,
@@ -65,7 +81,7 @@ class GrootN1d7Config:
         }
     )
     use_vl_self_attention: bool = True
-    vl_self_attention_cfg: Dict[str, Any] | None = field(
+    vl_self_attention_cfg: dict[str, Gr00tNetworkValue] | None = field(
         default_factory=lambda: {
             "positional_embeddings": None,
             "num_layers": 4,
@@ -90,6 +106,10 @@ class GrootN1d7Config:
     state_dropout_prob: float = 0.2
     max_num_embodiments: int = 32
 
+    def to_dict(self) -> dict[str, JsonValue]:
+        """Expose model configuration to adapter libraries."""
+        return asdict(self)
+
     @classmethod
     def from_config(cls, cfg: Any) -> "GrootN1d7Config":
         """Create from OmegaConf/dict/object."""
@@ -113,6 +133,8 @@ class GrootN1d7Config:
         return cls(**values)
 
     def __post_init__(self) -> None:
+        if self.state_history_length < 1:
+            raise ValueError("state_history_length must be positive")
         checkpoint_path = os.environ.get("CHECKPOINT_PATH")
         if checkpoint_path:
             self.base_model_path = checkpoint_path

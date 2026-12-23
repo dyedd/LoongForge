@@ -36,16 +36,24 @@ def _env_truthy(name: str, default: str = "0") -> bool:
     return os.getenv(name, default).lower() in {"1", "true", "yes", "on"}
 
 
-def _get_cuda_device_capability():
-    try:
-        if not torch.cuda.is_available():
-            return None
-        return torch.cuda.get_device_capability()
-    except Exception:
+_CUDA_CAPABILITY_BY_DEVICE: dict[int, tuple[int, int] | None] = {}
+
+
+def _get_cuda_device_capability() -> tuple[int, int] | None:
+    if not torch.cuda.is_available():
         return None
+    device_index = torch.cuda.current_device()
+    if device_index in _CUDA_CAPABILITY_BY_DEVICE:
+        return _CUDA_CAPABILITY_BY_DEVICE[device_index]
+    try:
+        capability = torch.cuda.get_device_capability(device_index)
+    except RuntimeError:
+        capability = None
+    _CUDA_CAPABILITY_BY_DEVICE[device_index] = capability
+    return capability
 
 
-def _gpu_supports_flash_attention():
+def _gpu_supports_flash_attention() -> bool:
     """FlashAttention requires Ampere (compute capability 8.0) or newer."""
     if not (FLASH_ATTN_2_AVAILABLE or FLASH_ATTN_3_AVAILABLE):
         return False
@@ -53,7 +61,7 @@ def _gpu_supports_flash_attention():
     return cap is not None and cap[0] >= 8
 
 
-def _gpu_supports_flash_attention_3():
+def _gpu_supports_flash_attention_3() -> bool:
     """FlashAttention 3 is intended for Hopper (compute capability 9.0+) or newer."""
     if not FLASH_ATTN_3_AVAILABLE:
         return False
@@ -138,7 +146,21 @@ def flash_attention(
 
     half_dtypes = (torch.float16, torch.bfloat16)
     assert dtype in half_dtypes
-    assert q.device.type == 'cuda' and q.size(-1) <= 256
+    assert q.size(-1) <= 256
+
+    if q.device.type != "cuda":
+        return _sdpa_attention_fallback(
+            q,
+            k,
+            v,
+            q_lens=q_lens,
+            k_lens=k_lens,
+            dropout_p=dropout_p,
+            softmax_scale=softmax_scale,
+            q_scale=q_scale,
+            causal=causal,
+            dtype=q.dtype,
+        )
 
     # Use PyTorch SDPA on pre-Ampere GPUs (FlashAttention requires Ampere or newer)
     if not _gpu_supports_flash_attention():

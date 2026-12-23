@@ -245,8 +245,11 @@ class DiT(ModelMixin, ConfigMixin):
         positional_embeddings: str | None = "sinusoidal",
         interleave_self_attention=False,
         cross_attention_dim: int | None = None,
+        use_mixed_attention: bool = False,
     ):
         super().__init__()
+        if use_mixed_attention:
+            raise ValueError("GR00T DiT does not support mixed attention")
 
         self.attention_head_dim = attention_head_dim
         self.inner_dim = self.config.num_attention_heads * self.config.attention_head_dim
@@ -294,6 +297,8 @@ class DiT(ModelMixin, ConfigMixin):
         timestep: torch.LongTensor | None = None,
         encoder_attention_mask: torch.Tensor | None = None,
         return_all_hidden_states: bool = False,
+        attention_mask: torch.Tensor | None = None,
+        use_encoder_attention_mask: bool = False,
     ):
         """Forward pass of DiT with optional collection of per-layer hidden states."""
         # Encode timesteps
@@ -310,17 +315,17 @@ class DiT(ModelMixin, ConfigMixin):
             if idx % 2 == 1 and self.config.interleave_self_attention:
                 hidden_states = block(
                     hidden_states,
-                    attention_mask=None,
+                    attention_mask=attention_mask,
                     encoder_hidden_states=None,
-                    encoder_attention_mask=None,
+                    encoder_attention_mask=encoder_attention_mask if use_encoder_attention_mask else None,
                     temb=temb,
                 )
             else:
                 hidden_states = block(
                     hidden_states,
-                    attention_mask=None,
+                    attention_mask=attention_mask,
                     encoder_hidden_states=encoder_hidden_states,
-                    encoder_attention_mask=None,
+                    encoder_attention_mask=encoder_attention_mask if use_encoder_attention_mask else None,
                     temb=temb,
                 )
             all_hidden_states.append(hidden_states)
@@ -361,6 +366,8 @@ class AlternateVLDiT(DiT):
         return_all_hidden_states: bool = False,
         image_mask: torch.Tensor | None = None,
         backbone_attention_mask: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        use_encoder_attention_mask: bool = False,
     ):
         assert image_mask is not None, "Image mask is required"
 
@@ -387,7 +394,7 @@ class AlternateVLDiT(DiT):
                 # Self-attention blocks
                 hidden_states = block(
                     hidden_states,
-                    attention_mask=None,
+                    attention_mask=attention_mask,
                     encoder_hidden_states=None,
                     encoder_attention_mask=None,
                     temb=temb,
@@ -403,7 +410,7 @@ class AlternateVLDiT(DiT):
 
                 hidden_states = block(
                     hidden_states,
-                    attention_mask=None,
+                    attention_mask=attention_mask,
                     encoder_hidden_states=encoder_hidden_states,
                     encoder_attention_mask=curr_encoder_attention_mask,
                     temb=temb,

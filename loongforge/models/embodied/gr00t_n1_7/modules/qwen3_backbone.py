@@ -1335,6 +1335,7 @@ class Qwen3Backbone(torch.nn.Module):
             self.language_model.layers.pop(-1)
 
         self._selected_layer_features = None
+        self.preserve_output_dtype: bool = False
         # Capture the LAST (post-truncation) decoder layer's PRE-final-RMSNorm
         # output as backbone_features, for BOTH transformers 4.x and 5.x. This
         # matches the official Isaac-GR00T backbone (output_hidden_states=True ->
@@ -1363,6 +1364,7 @@ class Qwen3Backbone(torch.nn.Module):
         self._apply_vision_patch_embed_channels_last()
 
     def _apply_vision_patch_embed_channels_last(self) -> None:
+        """Convert vision inputs to channels_last_3d and keep Conv3d weights contiguous for FSDP2."""
         visual = self.visual
         if visual is None:
             return
@@ -1378,12 +1380,11 @@ class Qwen3Backbone(torch.nn.Module):
         patched = 0
         for module in visual.modules():
             if isinstance(module, torch.nn.Conv3d):
-                module.to(memory_format=torch.channels_last_3d)
                 module.register_forward_pre_hook(_to_channels_last_3d)
                 patched += 1
         if patched:
             logger.debug(
-                "Applied channels_last_3d to %d vision patch-embed Conv3d "
+                "Applied channels_last_3d inputs to %d vision patch-embed Conv3d "
                 "module(s) (torch>=2.9 cuDNN Conv3d perf workaround).",
                 patched,
             )
@@ -1922,7 +1923,11 @@ class Qwen3Backbone(torch.nn.Module):
             )
         if self._selected_layer_features is None:
             raise RuntimeError("Qwen3-VL selected decoder layer did not produce features.")
-        outputs = self._selected_layer_features.to(torch.float32)
+        outputs = (
+            self._selected_layer_features
+            if self.preserve_output_dtype
+            else self._selected_layer_features.to(torch.float32)
+        )
         image_mask = vl_input["input_ids"] == self.model.config.image_token_id
         attention_mask = vl_input["attention_mask"] == 1
         return BatchFeature(

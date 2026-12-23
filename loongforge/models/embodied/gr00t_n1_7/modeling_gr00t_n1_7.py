@@ -15,11 +15,12 @@ import os
 from pathlib import Path
 import random
 import re
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, Dict, Iterable, Optional, Protocol, Tuple
 
 import numpy as np
 from PIL import Image
 import torch
+from pydantic import JsonValue
 from safetensors.torch import load_file
 from torch import nn
 import torch.nn.functional as F
@@ -41,11 +42,33 @@ from loongforge.data.embodied.gr00t_n1_7.transforms.gr00t_transform import (
 from loongforge.data.embodied.gr00t_n1_7.transforms.image_augmentations import (
     build_image_transformations_albumentations,
 )
+from loongforge.models.embodied.gr00t.action_head import Gr00tRLActionHead, Gr00tRLHooks, gr00t_network_options
+from loongforge.models.embodied.rl.interface import (
+    FP8Targets,
+    ObservationBatch,
+    RLModelConfig,
+    ReplayRequest,
+    ReplayResult,
+    SampleResult,
+    SupervisedRequest,
+    SupervisedResult,
+    TensorBatch,
+    VelocityRequest,
+    VelocityResult,
+)
 from loongforge.models.embodied.registry import register_model
 from .model_configuration_gr00t_n1_7 import GrootN1d7Config
-from .modules.dit import AlternateVLDiT, DiT, SelfAttentionTransformer
+from .modules.dit import AlternateVLDiT, BasicTransformerBlock, DiT, SelfAttentionTransformer
 from .modules.embodiment_mlp import CategorySpecificMLP, MultiEmbodimentActionEncoder
 from .modules.qwen3_backbone import Qwen3Backbone
+
+
+class _ModelInputBatch(Protocol):
+    def to_model_inputs(self) -> Dict[str, Any]: ...
+
+
+class _ActionHeadInputBatch(Protocol):
+    def to_action_head_inputs(self) -> tuple[BatchFeature, BatchFeature]: ...
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +83,7 @@ def _module_parameter_dtype(module: nn.Module) -> torch.dtype | None:
     return None
 
 
-class Gr00tN1d7ActionHead(nn.Module):
+class Gr00tN1d7ActionHead(Gr00tRLActionHead):
     """Flow-matching action head used by GR00T-N1.7."""
 
     supports_gradient_checkpointing = True
@@ -71,17 +94,17 @@ class Gr00tN1d7ActionHead(nn.Module):
         self.hidden_size = config.hidden_size
         self.input_embedding_dim = config.input_embedding_dim
 
+        diffusion_model_options = gr00t_network_options(config.diffusion_model_cfg)
+        diffusion_model_options.setdefault("cross_attention_dim", config.backbone_embedding_dim)
         if config.use_alternate_vl_dit:
             self.model = AlternateVLDiT(
-                **config.diffusion_model_cfg,
-                cross_attention_dim=config.backbone_embedding_dim,
+                **diffusion_model_options,
                 attend_text_every_n_blocks=config.attend_text_every_n_blocks,
             )
             logger.info("Using AlternateVLDiT for GR00T-N1.7 action head")
         else:
             self.model = DiT(
-                **config.diffusion_model_cfg,
-                cross_attention_dim=config.backbone_embedding_dim,
+                **diffusion_model_options,
             )
             logger.info("Using DiT for GR00T-N1.7 action head")
 
@@ -111,7 +134,7 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         vl_self_attention_cfg = config.vl_self_attention_cfg if config.use_vl_self_attention else None
         if vl_self_attention_cfg and vl_self_attention_cfg.get("num_layers", 0) > 0:
-            self.vl_self_attention = SelfAttentionTransformer(**vl_self_attention_cfg)
+            self.vl_self_attention = SelfAttentionTransformer(**gr00t_network_options(vl_self_attention_cfg))
         else:
             self.vl_self_attention = nn.Identity()
 
@@ -196,8 +219,25 @@ class Gr00tN1d7ActionHead(nn.Module):
             }
         )
 
-    def forward(self, backbone_output: BatchFeature, action_input: BatchFeature) -> BatchFeature:
+    def process_rl_backbone_output(self, backbone_output: BatchFeature) -> BatchFeature:
+        backbone_features = self.vlln(backbone_output.backbone_features)
+        if self.config.strict_vl_padding_mask and not isinstance(self.vl_self_attention, nn.Identity):
+            backbone_features = self.vl_self_attention(
+                backbone_features, attention_mask=backbone_output.backbone_attention_mask
+            )
+        else:
+            backbone_features = self.vl_self_attention(backbone_features)
+        return BatchFeature(data={**backbone_output, "backbone_features": backbone_features})
+
+    def forward(
+        self,
+        backbone_output: BatchFeature,
+        action_input: BatchFeature,
+        request: ObservationBatch | ReplayRequest | VelocityRequest | None = None,
+    ) -> BatchFeature | SampleResult | ReplayResult | VelocityResult:
         """Compute masked flow-matching MSE loss."""
+        if request is not None:
+            return self.forward_rl(backbone_output, action_input, request)
         self.set_frozen_modules_to_eval_mode()
         backbone_output = self.process_backbone_output(backbone_output)
 
@@ -383,8 +423,21 @@ class Gr00tN1d7(nn.Module):
             ),
         )
 
-    def forward(self, inputs: dict) -> BatchFeature:
+    def forward(
+        self, inputs: TensorBatch | ObservationBatch | ReplayRequest | SupervisedRequest | VelocityRequest
+    ) -> BatchFeature | SampleResult | ReplayResult | VelocityResult:
         """Forward through backbone and action head."""
+        if isinstance(inputs, (ObservationBatch, ReplayRequest, SupervisedRequest, VelocityRequest)):
+            tensor_inputs = dict(inputs.inputs)
+            for name in ("pixel_values", "image_grid_thw", "image_sizes"):
+                if name in tensor_inputs:
+                    visual = tensor_inputs[name]
+                    tensor_inputs[name] = visual.reshape(-1, visual.shape[-1])
+            backbone_inputs, action_inputs = self.prepare_input(tensor_inputs)
+            backbone_outputs = self.backbone(backbone_inputs)
+            if isinstance(inputs, SupervisedRequest):
+                return self.action_head(backbone_outputs, action_inputs)
+            return self.action_head(backbone_outputs, action_inputs, inputs)
         backbone_inputs, action_inputs = self.prepare_input(inputs)
         backbone_outputs = self.backbone(backbone_inputs)
         return self.action_head(backbone_outputs, action_inputs)
@@ -401,10 +454,32 @@ class Gr00tN1d7(nn.Module):
 
 
 @register_model("Gr00tN1d7")
-class GrootN1d7Policy(nn.Module):
+class GrootN1d7Policy(Gr00tRLHooks, nn.Module):
     """GR00T-N1.7 policy wrapper for LoongForge FinetuneTrainer."""
 
+    compile_block_types: tuple[type[nn.Module], ...] = (BasicTransformerBlock,)
+    rollout_compile_block_types: tuple[type[nn.Module], ...] = (
+        AlternateVLDiT,
+        SelfAttentionTransformer,
+    )
+    model_configuration_type = GrootN1d7Config
     preserve_param_dtype = True
+
+    @classmethod
+    def load_rl_processor_options(cls, checkpoint_path: Path) -> dict[str, JsonValue] | None:
+        from loongforge.data.embodied.gr00t_n1_7.transforms.gr00t_collator import load_gr00t_n1_7_processor_options
+
+        return load_gr00t_n1_7_processor_options(checkpoint_path)
+
+    def initialize_rl(self, config: RLModelConfig) -> None:
+        super().initialize_rl(config)
+        self.preserve_param_dtype = not (
+            self.config.load_bf16
+            and not self.config.backbone_trainable_params_fp32
+            and config.torch_dtype == torch.bfloat16
+        )
+        if not self.preserve_param_dtype and isinstance(self.model.backbone, Qwen3Backbone):
+            self.model.backbone.preserve_output_dtype = True
 
     def __init__(self, config: GrootN1d7Config):
         super().__init__()
@@ -434,6 +509,8 @@ class GrootN1d7Policy(nn.Module):
         self.action_dim = int(
             max(meta["end"] for meta in self.modality_meta["action"].values())
         )
+        self._predict_action_apply_sincos_state_encoding = False
+        self._predict_action_use_relative_action = True
         self._predict_action_initialized = False
         self._predict_action_validation_zero_state = False
         self._predict_action_use_bf16 = bool(config.use_bf16)
@@ -445,7 +522,7 @@ class GrootN1d7Policy(nn.Module):
         self._predict_action_eval_image_transform = None
 
     @staticmethod
-    def default_fp8_targets() -> Dict[str, Any]:
+    def default_fp8_targets() -> FP8Targets:
         """Convert the Qwen3-VL language backbone, the dominant GEMM cost."""
         return {
             "module_patterns": ["model.backbone.model.model"],
@@ -470,8 +547,16 @@ class GrootN1d7Policy(nn.Module):
         """Instantiate from config; weights are loaded by trainer via load_pretrained."""
         return cls(GrootN1d7Config.from_config(cfg))
 
-    def forward(self, batch) -> tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    def forward(
+        self,
+        batch: _ModelInputBatch | _ActionHeadInputBatch | ObservationBatch | ReplayRequest | SupervisedRequest | VelocityRequest,
+    ) -> tuple[torch.Tensor, Dict[str, torch.Tensor]] | SampleResult | ReplayResult | SupervisedResult | VelocityResult:
         """Return LoongForge trainer contract: loss plus log-loss dict."""
+        if isinstance(batch, (ObservationBatch, ReplayRequest, SupervisedRequest, VelocityRequest)):
+            if self.preserve_param_dtype and self.device.type == "cuda" and self._predict_action_use_bf16:
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    return self.forward_request(batch)
+            return self.forward_request(batch)
         action_head_inputs = getattr(batch, "to_action_head_inputs", None)
         if callable(action_head_inputs):
             backbone_output, action_input = action_head_inputs()
@@ -504,7 +589,9 @@ class GrootN1d7Policy(nn.Module):
 
     def _apply(self, fn, recurse=True):
         result = super()._apply(fn, recurse)
-        if not self._restoring_after_apply:
+        if not self.preserve_param_dtype:
+            _restore_rotary_buffers_fp32(self.model)
+        elif not self._restoring_after_apply:
             self._restore_precision_after_apply()
         return result
 
@@ -612,6 +699,8 @@ class GrootN1d7Policy(nn.Module):
         # use_percentiles=true (q01/q99), while the class defaults to min/max.
         # Getting this wrong silently rescales both the proprio fed to
         # state_encoder and the actions returned by unapply_action.
+        self._predict_action_apply_sincos_state_encoding = bool(pk.get("apply_sincos_state_encoding", self._predict_action_apply_sincos_state_encoding))
+        self._predict_action_use_relative_action = bool(pk.get("use_relative_action", self._predict_action_use_relative_action))
         self._predict_action_use_percentiles = bool(pk.get("use_percentiles", False))
         self._predict_action_clip_outliers = bool(pk.get("clip_outliers", True))
         self._predict_action_default_processor = self._build_state_action_processor(
@@ -627,7 +716,7 @@ class GrootN1d7Policy(nn.Module):
         image_target_size = list(pk.get("image_target_size") or [256, 256])
         image_crop_size = list(pk.get("image_crop_size") or [230, 230])
         crop_fraction = pk.get("crop_fraction", 0.95)
-        shortest_image_edge = pk.get("shortest_image_edge", 256)
+        shortest_image_edge = pk.get("shortest_image_edge")
         letter_box_transform = bool(pk.get("letter_box_transform", False))
         _, self._predict_action_eval_image_transform = build_image_transformations_albumentations(
             image_target_size,
@@ -1036,14 +1125,16 @@ class GrootN1d7Policy(nn.Module):
         return instruction_list
 
     @staticmethod
-    def _build_vlm_content(images: Iterable[Image.Image], instruction: str) -> dict[str, Any]:
+    def _build_vlm_content(
+        images: Iterable[Image.Image], instruction: str, *, formalize_language: bool = True
+    ) -> dict[str, Any]:
         pil_images = [image.convert("RGB") for image in images]
         conversation = [
             {
                 "role": "user",
                 "content": [
                     *[{"type": "image", "image": image} for image in pil_images],
-                    {"type": "text", "text": _formalize_language(instruction)},
+                    {"type": "text", "text": _formalize_language(instruction) if formalize_language else instruction},
                 ],
             }
         ]
@@ -1092,8 +1183,8 @@ class GrootN1d7Policy(nn.Module):
             statistics=statistics,
             use_percentiles=self._predict_action_use_percentiles,
             clip_outliers=self._predict_action_clip_outliers,
-            apply_sincos_state_encoding=False,
-            use_relative_action=True,
+            apply_sincos_state_encoding=self._predict_action_apply_sincos_state_encoding,
+            use_relative_action=self._predict_action_use_relative_action,
         )
         processor.eval()
         return processor

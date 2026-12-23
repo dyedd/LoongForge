@@ -151,3 +151,30 @@ MODEL_CONFIG_REGISTRY = {
     },
 }
 ```
+
+## 4. 支持具身模型与张量 RL 协议
+
+具身模型运行在 Torch 引擎上，需在 `loongforge/models/catalog.py` 的 `TrainingEngine.TORCH` 下登记 YAML 配置路径，并通过 `loongforge/models/embodied/registry.py` 的 `@register_model("<model_type>")` 注册模型类。每个模型族对应 `configs/models/<family>/` 下的 YAML 配方、`loongforge/models/embodied/<family>/model_configuration_<family>.py` 中的模型配置类，以及 `loongforge/data/embodied/<family>/` 中的数据配置类。
+
+### 4.1 原生张量 RL 协议
+
+支持原生强化学习采样、概率回放、监督前向或速度预测的模型，继承 `loongforge/models/embodied/rl/interface.py` 中的 `RLPolicyMixin`。该协议仅消费模型空间内已准备好的张量；环境字段映射、夹爪符号约定与强化学习算法状态由外部调用方维护。
+
+| 请求类型 | 返回类型 | 用途 |
+| --- | --- | --- |
+| `ObservationBatch` | `SampleResult` | 在模型空间采样动作，返回可直接回放的记录及请求的 log-prob 与 value。 |
+| `ReplayRequest` | `ReplayResult` | 基于同一采样记录执行可微前向，重算 log-prob、value 或 entropy。 |
+| `SupervisedRequest` | `SupervisedResult` | 返回保留计算图的标量监督损失与模型指标。 |
+| `VelocityRequest` | `VelocityResult` | 在给定整数扩散时间步下输出模型全宽原始速度预测。 |
+
+接入模型需通过 `RLCapabilities(sample=..., replay=..., values=..., entropy=..., supervised=..., velocity=...)` 声明实际支持的操作，实现 `from_rl_config(cls, config: RLModelConfig)`，并按需复用 `loongforge/models/embodied/rl/readout.py` 中的 `FlowRLReadout`。
+
+### 4.2 编译与精度声明
+
+`RLPolicyMixin` 提供以下可选属性与钩子，供分布式包装和编译流程遵循模型约束：
+
+- `compile_block_types` 与 `rollout_compile_block_types`：分别声明训练与推理阶段适用区域 `torch.compile` 的子模块类型。
+- `preserve_param_dtype`：模型内部自行管理混合参数精度时设为 `True`，避免设备迁移时被统一强转。
+- `preserve_forward_input_dtype`：需要保留调用方浮点输入精度（如 FP32 回放张量）时返回 `True`。
+- `default_fp8_targets()` 与 `fp8_unsupported_reason()`：声明默认 FP8 转换目标或显式的不支持原因。
+- `post_fsdp_wrap(device=..., compute_dtype=...)`：在分布式包装后检查是否残留 meta 张量，并完成与设备绑定的缓冲区初始化。

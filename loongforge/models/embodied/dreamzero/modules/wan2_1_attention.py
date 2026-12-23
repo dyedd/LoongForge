@@ -39,12 +39,14 @@ try:
 except ModuleNotFoundError:
     FLASH_ATTN_2_AVAILABLE = False
 
-try:
-    from loongforge.models.embodied.dreamzero.modules.cudnn_attention import DotProductAttention
+TRANSFORMER_ENGINE_AVAILABLE = False
+if torch.cuda.is_available():
+    try:
+        from loongforge.models.embodied.dreamzero.modules.cudnn_attention import DotProductAttention
 
-    TRANSFORMER_ENGINE_AVAILABLE = True
-except ModuleNotFoundError:
-    TRANSFORMER_ENGINE_AVAILABLE = False
+        TRANSFORMER_ENGINE_AVAILABLE = True
+    except ModuleNotFoundError:
+        TRANSFORMER_ENGINE_AVAILABLE = False
 
 
 def _env_truthy(name: str, default: str = "0") -> bool:
@@ -180,17 +182,25 @@ def preseed_uniform_fa_lens_cache(
             _get_uniform_lens(batch_size, seq_len, device)
 
 
-def _gpu_supports_flash_attention():
+_FA_SUPPORT_BY_DEVICE: dict[int, bool] = {}
+
+
+def _gpu_supports_flash_attention() -> bool:
     """FlashAttention requires Ampere (compute capability 8.0) or newer."""
     if not (FLASH_ATTN_2_AVAILABLE or FLASH_ATTN_3_AVAILABLE):
         return False
-    try:
-        if not torch.cuda.is_available():
-            return False
-        cap = torch.cuda.get_device_capability()
-        return cap[0] >= 8
-    except Exception:
+    if not torch.cuda.is_available():
         return False
+    device_index = torch.cuda.current_device()
+    cached = _FA_SUPPORT_BY_DEVICE.get(device_index)
+    if cached is not None:
+        return cached
+    try:
+        supported = torch.cuda.get_device_capability(device_index)[0] >= 8
+    except RuntimeError:
+        supported = False
+    _FA_SUPPORT_BY_DEVICE[device_index] = supported
+    return supported
 
 
 def _sdpa_attention_fallback(
@@ -268,7 +278,21 @@ def flash_attention(
 
     half_dtypes = (torch.float16, torch.bfloat16)
     assert dtype in half_dtypes
-    assert q.device.type == 'cuda' and q.size(-1) <= 256
+    assert q.size(-1) <= 256
+
+    if q.device.type != "cuda":
+        return _sdpa_attention_fallback(
+            q,
+            k,
+            v,
+            q_lens=q_lens,
+            k_lens=k_lens,
+            dropout_p=dropout_p,
+            softmax_scale=softmax_scale,
+            q_scale=q_scale,
+            causal=causal,
+            dtype=q.dtype,
+        )
 
     # Use PyTorch SDPA on pre-Ampere GPUs (FlashAttention requires Ampere or newer)
     if not _gpu_supports_flash_attention():

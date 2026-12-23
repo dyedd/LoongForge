@@ -12,6 +12,8 @@ kept here because checkpoint key names and module structure depend on them.
 """
 
 import logging
+from collections.abc import Callable
+import math
 
 from .wan2_1_attention import AttentionModule, preseed_uniform_fa_lens_cache
 from .action_encoder import (
@@ -41,7 +43,6 @@ from diffusers.models.modeling_utils import ModelMixin
 import torch.nn as nn
 import torch.nn.functional as F
 import torch
-import math
 import torch.distributed as dist
 
 logger = logging.getLogger(__name__)
@@ -488,46 +489,54 @@ class MultiEmbodimentActionEncoder(nn.Module):
 
 
 def causal_rope_action_apply(
-    x,
-    freqs,
-    freqs_action,
-    freqs_state,
-    action_register_length,
-    num_action_per_block,
-    num_state_per_block,
-    action_state_index,
+    x: torch.Tensor,
+    freqs: torch.Tensor,
+    freqs_action: torch.Tensor,
+    freqs_state: torch.Tensor,
+    action_register_length: int | None,
+    num_action_per_block: int,
+    num_state_per_block: int,
+    action_state_index: int,
     *,
     fused_rope: bool = False,
     fused_rope_fp64: bool = False,
-):
+) -> torch.Tensor:
     """Apply causal RoPE with optional fused action/state rotary handling."""
-    action_len = 0
-    state_len = 0
-    action_offset = 0
-    state_offset = 0
-    if action_register_length is not None:
-        assert action_register_length == (num_action_per_block + num_state_per_block)
-        action_len = num_action_per_block
-        state_len = num_state_per_block
-        action_offset = action_state_index * num_action_per_block
-        state_offset = action_state_index * num_state_per_block
-    fused = _rope_apply_polar_fused(
+    if fused_rope:
+        action_len = 0
+        state_len = 0
+        action_offset = 0
+        state_offset = 0
+        if action_register_length is not None:
+            assert action_register_length == (num_action_per_block + num_state_per_block)
+            action_len = num_action_per_block
+            state_len = num_state_per_block
+            action_offset = action_state_index * num_action_per_block
+            state_offset = action_state_index * num_state_per_block
+        fused = _rope_apply_polar_fused(
+            x,
+            freqs,
+            freqs_action,
+            freqs_state,
+            action_len=action_len,
+            state_len=state_len,
+            action_offset=action_offset,
+            state_offset=state_offset,
+            enabled=True,
+            use_fp64=fused_rope_fp64,
+        )
+        if fused is not None:
+            return fused
+    return causal_rope_action_apply_polar(
         x,
         freqs,
         freqs_action,
         freqs_state,
-        action_len=action_len,
-        state_len=state_len,
-        action_offset=action_offset,
-        state_offset=state_offset,
-        enabled=fused_rope,
-        use_fp64=fused_rope_fp64,
+        action_register_length,
+        num_action_per_block,
+        num_state_per_block,
+        action_state_index,
     )
-    if fused is not None:
-        return fused
-    return causal_rope_action_apply_polar(
-        x, freqs, freqs_action, freqs_state, action_register_length,
-        num_action_per_block, num_state_per_block, action_state_index)
 
 
 def causal_rope_action_apply_polar(
@@ -655,7 +664,6 @@ class CausalWanSelfAttention(nn.Module):
             backend=self.attention_backend,
             **self._dreamzero_attention_kwargs,
         )
-        self._qkv_projection_impl = self._qkv_projection
         self._compile_attention_processors()
         self._dreamzero_compile_attn_warmup_done = set()
 
@@ -1593,13 +1601,15 @@ class CausalWanSelfAttention(nn.Module):
             freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
         """
         b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
-        q, k, v = self._qkv_projection_impl(x, b, s, n, d)
-        cp_group = _dreamzero_context_parallel_group(self._dreamzero_context_parallel_enabled)
-        cp_size = _dreamzero_context_parallel_world_size(cp_group)
-        use_context_parallel = _dreamzero_context_parallel_active(
-            self._dreamzero_context_parallel_enabled,
-            cp_group,
-        )
+        q, k, v = self._qkv_projection(x, b, s, n, d)
+        if self._dreamzero_context_parallel_enabled:
+            cp_group = _dreamzero_context_parallel_group(True)
+            cp_size = _dreamzero_context_parallel_world_size(cp_group)
+            use_context_parallel = cp_size > 1
+        else:
+            cp_group = None
+            cp_size = 1
+            use_context_parallel = False
         if use_context_parallel and kv_cache is not None:
             raise NotImplementedError(
                 "DreamZero context parallelism currently supports training paths only "
@@ -2010,9 +2020,9 @@ class CausalWanAttentionBlock(nn.Module):
                                                                       (-1, -1),
                                                                       qk_norm,
                                                                       eps)
-        self._cross_attn_impl = self.cross_attn.forward
+        self._compiled_cross_attn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
         if _dreamzero_perf_bool(performance_options, "compile_causal_cross_attention", False):
-            self._cross_attn_impl = _dreamzero_compile_callable(
+            self._compiled_cross_attn = _dreamzero_compile_callable(
                 self.cross_attn.forward,
                 "CausalWanAttentionBlock.cross_attn.forward",
                 mode="default",
@@ -2026,7 +2036,6 @@ class CausalWanAttentionBlock(nn.Module):
         self.ffn = nn.Sequential(
             nn.Linear(dim, ffn_dim), nn.GELU(approximate='tanh'),
             nn.Linear(ffn_dim, dim))
-        self._ffn_impl = self._ffn_forward
 
         # modulation
         self.modulation = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
@@ -2040,9 +2049,6 @@ class CausalWanAttentionBlock(nn.Module):
             "compile_causal_attention_block",
             False,
         )
-
-    def _ffn_forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.ffn(x)
 
     def _forward_block(
         self,
@@ -2065,29 +2071,22 @@ class CausalWanAttentionBlock(nn.Module):
             e(Tensor): Shape [B, F, 6, C]
             freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
         """
-        e = (self.modulation.unsqueeze(1) + e).chunk(6, dim=2)
-
-        # Align modulation sequence length to x so mul/add broadcast (e.g. when F != L under compile)
-        L = x.shape[1]
-        aligned = []
-        for part in e:
-            L_e = part.shape[1]
-            if L_e == L:
-                aligned.append(part)
-            elif L_e >= L:
-                aligned.append(part[:, :L])
+        seq_len = x.shape[1]
+        mod_len = e.shape[1]
+        if mod_len != seq_len:
+            if mod_len > seq_len:
+                e = e[:, :seq_len]
             else:
-                repeat = (L + L_e - 1) // L_e
-                aligned.append(part.repeat_interleave(repeat, dim=1)[:, :L])
-        e = tuple(part.squeeze(2) for part in aligned)
+                repeat = (seq_len + mod_len - 1) // mod_len
+                e = e.repeat_interleave(repeat, dim=1)[:, :seq_len]
+        e0, e1, e2, e3, e4, e5 = (self.modulation.unsqueeze(1) + e).unbind(dim=2)
 
         # self-attention
         norm_modulate_impl = self._dreamzero_block_norm_modulate_impl
         if norm_modulate_impl is not None:
-            self_attn_input = norm_modulate_impl(x, e[1], e[0])
+            self_attn_input = norm_modulate_impl(x, e1, e0)
         else:
-            norm1_x = self.norm1(x)
-            self_attn_input = norm1_x * (1 + e[1]) + e[0]
+            self_attn_input = self.norm1(x) * (1 + e1) + e0
         y, updated_kv_cache = self.self_attn(
             x=self_attn_input,
             freqs=freqs,
@@ -2099,33 +2098,69 @@ class CausalWanAttentionBlock(nn.Module):
             is_tf=is_tf,
             current_start_frame=current_start_frame,
         )
-        self_attn_scale = e[2].squeeze(2)
-        self_attn_delta = y * self_attn_scale
-        self_attn_residual = x
-        x = self_attn_residual + self_attn_delta
+        x = x + y * e2
 
         cross_attn_input = self.norm3(x)
-        y = self._cross_attn_impl(cross_attn_input, context)
-        cross_attn_residual = x
-        x = cross_attn_residual + y
-        norm_modulate_impl = self._dreamzero_block_norm_modulate_impl
-        if norm_modulate_impl is not None:
-            ffn_input = norm_modulate_impl(x, e[4], e[3])
+        if self._compiled_cross_attn is not None:
+            y = self._compiled_cross_attn(cross_attn_input, context)
         else:
-            norm2_x = self.norm2(x)
-            ffn_input = norm2_x * (1 + e[4]) + e[3]
-        y = self._ffn_impl(ffn_input)
-        ffn_scale = e[5].squeeze(2)
-        ffn_delta = y * ffn_scale
-        ffn_residual = x
-        x = ffn_residual + ffn_delta
+            y = self.cross_attn(cross_attn_input, context)
+        x = x + y
+
+        if norm_modulate_impl is not None:
+            ffn_input = norm_modulate_impl(x, e4, e3)
+        else:
+            ffn_input = self.norm2(x) * (1 + e4) + e3
+        y = self.ffn(ffn_input)
+        x = x + y * e5
         return x, updated_kv_cache
 
-    def forward(self, *args, **kwargs):
+    def forward(
+        self,
+        x: torch.Tensor,
+        e: torch.Tensor,
+        freqs: torch.Tensor,
+        freqs_action: torch.Tensor,
+        freqs_state: torch.Tensor,
+        action_register_length: int | None,
+        context: torch.Tensor,
+        kv_cache: torch.Tensor | None = None,
+        crossattn_cache: torch.Tensor | None = None,
+        current_start_frame: int = 0,
+        is_tf: bool = True,
+        freqs_action_state: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run the block eagerly or through the shared compiled function."""
         if self._dreamzero_compile_block:
-            return _dreamzero_compiled_causal_block_forward()(self, *args, **kwargs)
-        return self._forward_block(*args, **kwargs)
+            return _dreamzero_compiled_causal_block_forward()(
+                self,
+                x,
+                e,
+                freqs,
+                freqs_action,
+                freqs_state,
+                action_register_length,
+                context,
+                kv_cache,
+                crossattn_cache,
+                current_start_frame,
+                is_tf,
+                freqs_action_state,
+            )
+        return self._forward_block(
+            x,
+            e,
+            freqs,
+            freqs_action,
+            freqs_state,
+            action_register_length,
+            context,
+            kv_cache,
+            crossattn_cache,
+            current_start_frame,
+            is_tf,
+            freqs_action_state,
+        )
 
 
 class CausalHead(nn.Module):
@@ -2146,29 +2181,23 @@ class CausalHead(nn.Module):
         # modulation
         self.modulation = nn.Parameter(torch.randn(1, 2, dim) / dim**0.5)
 
-    def forward(self, x, e):
+    def forward(self, x: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
         r"""
         Args:
             x(Tensor): Shape [B, L1, C]
             e(Tensor): Shape [B, F, 1, C]
         """
-        e = (self.modulation.unsqueeze(1) + e).chunk(2, dim=2)
-        # Align modulation sequence length to x (e.g. when F != L1 under compile)
-        L = x.shape[1]
-        aligned = []
-        for part in e:
-            L_e = part.shape[1]
-            if L_e == L:
-                aligned.append(part)
-            elif L_e >= L:
-                aligned.append(part[:, :L])
+        seq_len = x.shape[1]
+        mod_len = e.shape[1]
+        if mod_len != seq_len:
+            if mod_len > seq_len:
+                e = e[:, :seq_len]
             else:
-                repeat = (L + L_e - 1) // L_e
-                aligned.append(part.repeat_interleave(repeat, dim=1)[:, :L])
-        e = tuple(aligned)
-        head_input = self.norm(x) * (1 + e[1].squeeze(2)) + e[0].squeeze(2)
-        x = self.head(head_input)
-        return x
+                repeat = (seq_len + mod_len - 1) // mod_len
+                e = e.repeat_interleave(repeat, dim=1)[:, :seq_len]
+        e0, e1 = (self.modulation.unsqueeze(1) + e).unbind(dim=2)
+        head_input = self.norm(x) * (1 + e1) + e0
+        return self.head(head_input)
 
 
 class CausalWanModel(ModelMixin, ConfigMixin):
@@ -2632,7 +2661,11 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         state: torch.Tensor | None,
         kv_cache: list[torch.Tensor],
         current_start_frame: int,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor]]:
+        return_hidden_states: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor]]
+        | tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor], torch.Tensor]
+    ):
         r"""
         Forward pass through the diffusion model blocks.
         """
@@ -2705,12 +2738,14 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             action_noise_pred = None
 
         # Build a tensor that contains only video tokens per sample with length = max(video_lens)
-        x_video = x[:, :seq_len]
+        x_video_hidden = x[:, :seq_len]
         e_video = e[:, :seq_len]
 
         # Unpatchify video-only tokens
-        x_video = self.head(x_video, e_video.unsqueeze(2))
+        x_video = self.head(x_video_hidden, e_video.unsqueeze(2))
 
+        if return_hidden_states:
+            return x_video, action_noise_pred, updated_kv_caches, x_video_hidden
         return x_video, action_noise_pred, updated_kv_caches
 
 
@@ -2810,7 +2845,11 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         timestep_action=None,
         state=None,
         embodiment_id=None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor]]:
+        return_hidden_states: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor]]
+        | tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor], torch.Tensor]
+    ):
         r"""
         Run the diffusion model with kv caching.
         See Algorithm 2 of CausVid paper https://arxiv.org/abs/2412.07772 for details.
@@ -2859,7 +2898,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             start_frame=current_start_frame,
         )
 
-        x_video, action_noise_pred, updated_kv_caches = self._forward_blocks(
+        block_outputs = self._forward_blocks(
             x=x,
             seq_len=seq_len,
             freqs=freqs,
@@ -2872,7 +2911,13 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             state=state,
             kv_cache=kv_cache,
             current_start_frame=current_start_frame,
+            return_hidden_states=return_hidden_states,
         )
+        if return_hidden_states:
+            x_video, action_noise_pred, updated_kv_caches, hidden_states = block_outputs
+        else:
+            x_video, action_noise_pred, updated_kv_caches = block_outputs
+            hidden_states = None
 
         # Copy the updated KV caches back to the original KV cache.
         x_video = x_video.clone()
@@ -2883,6 +2928,9 @@ class CausalWanModel(ModelMixin, ConfigMixin):
 
         video_noise_pred = self.unpatchify(x_video, grid_size)
 
+        if return_hidden_states:
+            assert hidden_states is not None
+            return video_noise_pred, action_noise_pred, updated_kv_caches, hidden_states
         return video_noise_pred, action_noise_pred, updated_kv_caches
 
     def _forward_train(

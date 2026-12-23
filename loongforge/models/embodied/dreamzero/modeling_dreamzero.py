@@ -11,13 +11,18 @@ frozen-module mode management.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import fields
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
-from torch import Tensor
+from omegaconf import DictConfig, OmegaConf
+from omegaconf.errors import OmegaConfBaseException
+from torch import Tensor, nn
 
 try:
     from lerobot.policies.pretrained import PreTrainedPolicy
@@ -27,17 +32,123 @@ except Exception:  # pragma: no cover - lerobot may be optional in some envs
 from transformers.feature_extraction_utils import BatchFeature
 
 from loongforge.models.embodied.registry import register_model
+from loongforge.models.embodied.rl.interface import (
+    ConfigValue,
+    ObservationBatch,
+    RLCapabilities,
+    RLModelConfig,
+    RLPolicyMixin,
+    ReplayRequest,
+    ReplayResult,
+    SampleResult,
+    TensorBatch,
+)
 
 from .model_configuration_dreamzero import DreamZeroConfig
 from .modules.action_head_tf import WANPolicyHead, WANPolicyHeadConfig
+from .modules.causal_wan_model import CausalWanAttentionBlock
 from .precomputed_cache import build_precomputed_cache_config
+from .rl_readout import (
+    DreamZeroFlowDimensions,
+    DreamZeroFlowRLReadout,
+    DreamZeroFlowReadoutConfig,
+)
 
 if TYPE_CHECKING:
     from loongforge.engines.torch.distributed.context import DistributedContext
 
-__all__ = ["DreamZeroPolicy", "DreamZeroConfig", "build_action_head_config"]
+__all__ = [
+    "CHECKPOINT_GEOMETRY_FIELDS",
+    "DreamZeroConfig",
+    "DreamZeroPolicy",
+    "build_action_head_config",
+    "extract_checkpoint_geometry",
+    "resolve_recipe_model_dict",
+]
 
 logger = logging.getLogger(__name__)
+
+_DREAMZERO_RUNTIME_EMBODIMENT_ID = 0
+CHECKPOINT_GEOMETRY_FIELDS: frozenset[str] = frozenset(
+    {
+        "action_horizon",
+        "num_frames",
+        "num_frame_per_block",
+        "num_action_per_block",
+        "num_state_per_block",
+        "max_chunk_size",
+        "max_state_dim",
+        "max_action_dim",
+        "target_video_height",
+        "target_video_width",
+    }
+)
+
+
+def extract_checkpoint_geometry(checkpoint_path: Path) -> dict[str, ConfigValue]:
+    """Read geometry fields from a DreamZero checkpoint config.json without cluster paths."""
+    config_file = checkpoint_path / "config.json"
+    if not config_file.is_file():
+        return {}
+    decoded: object = json.loads(config_file.read_text())
+    if not isinstance(decoded, dict):
+        return {}
+    geometry: dict[str, ConfigValue] = {}
+    action_head = decoded.get("action_head_cfg")
+    if isinstance(action_head, dict):
+        inner = action_head.get("config")
+        if isinstance(inner, dict):
+            for key in CHECKPOINT_GEOMETRY_FIELDS:
+                value = inner.get(key)
+                if isinstance(value, (int, float, bool, str)):
+                    geometry[key] = value
+            diffusion = inner.get("diffusion_model_cfg")
+            if isinstance(diffusion, dict):
+                for key in CHECKPOINT_GEOMETRY_FIELDS:
+                    value = diffusion.get(key)
+                    if isinstance(value, (int, float, bool, str)) and key not in geometry:
+                        geometry[key] = value
+    for key in CHECKPOINT_GEOMETRY_FIELDS:
+        value = decoded.get(key)
+        if isinstance(value, (int, float, bool, str)) and key not in geometry:
+            geometry[key] = value
+    return geometry
+
+
+def _has_checkpoint_safetensors(checkpoint_path: Path) -> bool:
+    if checkpoint_path.is_file() and checkpoint_path.suffix == ".safetensors":
+        return True
+    if not checkpoint_path.is_dir():
+        return False
+    if (checkpoint_path / "model.safetensors.index.json").is_file():
+        return True
+    return any(checkpoint_path.glob("*.safetensors"))
+
+
+def resolve_recipe_model_dict(
+    recipe_path: Path | None,
+    overrides: Mapping[str, ConfigValue],
+) -> dict[str, ConfigValue]:
+    """Resolve non-overridden fields from a DreamZero YAML recipe, failing on unresolved values."""
+    if recipe_path is None or not recipe_path.is_file():
+        return {}
+    loaded = OmegaConf.load(recipe_path)
+    if not isinstance(loaded, DictConfig) or "model" not in loaded:
+        return {}
+    model_section = loaded["model"]
+    if not OmegaConf.is_config(model_section):
+        return {}
+    raw_container = OmegaConf.to_container(model_section, resolve=False)
+    if not isinstance(raw_container, dict):
+        return {}
+    remaining = OmegaConf.create({key: value for key, value in raw_container.items() if key not in overrides})
+    try:
+        resolved = OmegaConf.to_container(remaining, resolve=True)
+    except OmegaConfBaseException as exc:
+        raise ValueError(f"Unresolved interpolation in DreamZero recipe {recipe_path}: {exc}") from exc
+    if not isinstance(resolved, dict):
+        return {}
+    return {str(key): value for key, value in resolved.items()}
 
 
 def build_action_head_config(model_config: DreamZeroConfig) -> WANPolicyHeadConfig:
@@ -142,7 +253,7 @@ def _config_to_dreamzero(cfg: Any) -> DreamZeroConfig:
 
 
 @register_model("dreamzero")
-class DreamZeroPolicy(PreTrainedPolicy):
+class DreamZeroPolicy(RLPolicyMixin, PreTrainedPolicy):
     """DreamZero policy = WANPolicyHead (action head) + frozen encoders + CausalWanModel.
 
     The four submodules (text_encoder, image_encoder, vae, model) are passed
@@ -152,6 +263,8 @@ class DreamZeroPolicy(PreTrainedPolicy):
 
     config_class = DreamZeroConfig
     name = "dreamzero"
+    compile_block_types: tuple[type[nn.Module], ...] = (CausalWanAttentionBlock,)
+    preserve_param_dtype: bool = False
 
     def __init__(
         self,
@@ -176,6 +289,225 @@ class DreamZeroPolicy(PreTrainedPolicy):
         self._action_queue: deque[Tensor] = deque(maxlen=config.n_action_steps)
         self._initial_param_rounding_done = False
         self._train_rng_reset_after_first_batch_done = False
+        self.rl_readout: DreamZeroFlowRLReadout | None = None
+
+    @classmethod
+    def from_rl_config(cls, config: RLModelConfig) -> "DreamZeroPolicy":
+        """Build DreamZeroPolicy with priority: explicit overrides > recipe > checkpoint geometry."""
+        from loongforge.models.embodied.registry import build_model
+
+        recipe_path = Path(config.recipe_path) if config.recipe_path is not None else None
+        overrides: dict[str, ConfigValue] = dict(config.model_options)
+        has_safetensors = _has_checkpoint_safetensors(config.checkpoint_path)
+        excluded_from_recipe = dict(overrides)
+        if has_safetensors and "dit_pretrained_path" not in excluded_from_recipe:
+            excluded_from_recipe["dit_pretrained_path"] = ""
+        recipe_options = resolve_recipe_model_dict(recipe_path, excluded_from_recipe)
+        geometry_options = extract_checkpoint_geometry(config.checkpoint_path)
+
+        combined: dict[str, ConfigValue] = {}
+        combined.update(geometry_options)
+        combined.update(recipe_options)
+        combined.update(overrides)
+
+        if has_safetensors:
+            if "dit_init_checkpoint_path" not in overrides:
+                combined["dit_init_checkpoint_path"] = str(config.checkpoint_path)
+            if "action_state_init_checkpoint_path" not in overrides:
+                combined["action_state_init_checkpoint_path"] = str(config.checkpoint_path)
+            if "dit_pretrained_path" not in overrides:
+                combined["dit_pretrained_path"] = ""
+
+        # External RL callers compile transformer blocks via compile_block_types.
+        combined["compile_causal_attention"] = False
+        combined["compile_causal_attention_block"] = False
+        combined.setdefault("batch_vae_encode", True)
+        combined.setdefault("prompt_emb_cache", "gpu")
+        combined["skip_init_weights"] = bool(str(combined.get("dit_init_checkpoint_path") or "").strip())
+        combined["model_type"] = config.model_type
+
+        valid_field_names = {item.name for item in fields(DreamZeroConfig)}
+        filtered = {key: value for key, value in combined.items() if key in valid_field_names}
+        model_config = DreamZeroConfig(**filtered)
+        policy = build_model(model_config)
+        if not isinstance(policy, cls):
+            raise TypeError(f"Expected {cls.__name__} from embodied registry, got {type(policy).__name__}")
+        policy.initialize_rl(config)
+        return policy
+
+    def initialize_rl(self, config: RLModelConfig) -> None:
+        """Attach DreamZeroFlowRLReadout and disable internal per-block compile."""
+        self.rl_model_config = config
+        self.config.compile_causal_attention = False
+        self.config.compile_causal_attention_block = False
+        for block in self.action_head.model.blocks:
+            block._dreamzero_compile_block = False
+
+        readout_options: dict[str, ConfigValue] = dict(config.readout_options)
+        if config.num_steps is not None:
+            readout_options["num_inference_steps"] = config.num_steps
+        readout_config = DreamZeroFlowReadoutConfig.model_validate(readout_options)
+
+        vae_spatial_stride = 16 if self.config.vae_class == "WanVideoVAE38" else 8
+        target_height = self.config.target_video_height or 160
+        target_width = self.config.target_video_width or 320
+        latent_height = target_height // vae_spatial_stride
+        latent_width = target_width // vae_spatial_stride
+
+        dimensions = DreamZeroFlowDimensions(
+            model_action_dim=self.action_head.model.action_dim,
+            env_action_dim=config.env_action_dim,
+            action_horizon=self.action_head.action_horizon,
+            output_action_chunks=config.output_action_chunks,
+            num_inference_steps=readout_config.num_inference_steps,
+            num_timestep_buckets=self.config.num_timestep_buckets,
+            num_frame_per_block=self.action_head.num_frame_per_block,
+            video_latent_channels=self.action_head.model.in_dim,
+            video_latent_height=latent_height,
+            video_latent_width=latent_width,
+        )
+        self.rl_readout = DreamZeroFlowRLReadout(
+            readout_config,
+            dimensions,
+            hidden_dim=self.action_head.model.dim,
+            state_dim=self.action_head.model.dim,
+        )
+        self.set_frozen_modules_to_eval_mode()
+
+    @property
+    def preserve_forward_input_dtype(self) -> bool:
+        return self.rl_readout is not None
+
+    @property
+    def rl_capabilities(self) -> RLCapabilities:
+        if self.rl_readout is None:
+            return RLCapabilities()
+        return RLCapabilities(
+            sample=True,
+            replay=True,
+            values=self.rl_readout.value_head is not None,
+        )
+
+    def _resolve_rl_device_and_dtype(self) -> tuple[torch.device, torch.dtype]:
+        first_param = next(self.action_head.model.parameters())
+        device = first_param.device
+        if device.type == "cuda" and torch.is_autocast_enabled("cuda"):
+            return device, torch.get_autocast_dtype("cuda")
+        if device.type == "cuda" and self.rl_model_config.torch_dtype != torch.float32:
+            return device, self.rl_model_config.torch_dtype
+        return device, first_param.dtype
+
+    def forward_request(
+        self,
+        request: ObservationBatch | ReplayRequest,
+    ) -> SampleResult | ReplayResult:
+        """Execute DreamZero batched rollout sampling or differentiable PPO replay."""
+        if self.rl_readout is None:
+            raise RuntimeError("DreamZero model was constructed without RL readout")
+        self.set_frozen_modules_to_eval_mode()
+        device, compute_dtype = self._resolve_rl_device_and_dtype()
+        inputs = request.inputs
+
+        text = inputs["text"].to(device=device, dtype=torch.long)
+        text_attention_mask = inputs["text_attention_mask"].to(device=device, dtype=torch.long)
+
+        if isinstance(request, ReplayRequest) and "first_frame_latent" in inputs and "clip_feas" in inputs:
+            first_frame_latent = inputs["first_frame_latent"].to(device=device, dtype=compute_dtype)
+            clip_feas = inputs["clip_feas"].to(device=device, dtype=compute_dtype)
+            prompt_embs = self.action_head.encode_rl_prompt(
+                text,
+                text_attention_mask,
+                device=device,
+                dtype=compute_dtype,
+            )
+        else:
+            if "images" not in inputs:
+                raise KeyError("DreamZero RL forward requires cached first_frame_latent/clip_feas or raw images")
+            first_frame_latent, clip_feas, prompt_embs = self.action_head.encode_rl_conditioning(
+                inputs["images"],
+                text,
+                text_attention_mask,
+                device=device,
+                dtype=compute_dtype,
+            )
+
+        state = inputs["state"].to(device=device, dtype=compute_dtype)
+        if state.ndim == 2:
+            state = state.unsqueeze(1)
+        if "embodiment_id" in inputs:
+            embodiment_id = inputs["embodiment_id"].to(device=device, dtype=torch.long)
+        else:
+            embodiment_id = torch.full(
+                (state.shape[0],),
+                _DREAMZERO_RUNTIME_EMBODIMENT_ID,
+                device=device,
+                dtype=torch.long,
+            )
+
+        with torch.amp.autocast(
+            device_type=device.type,
+            dtype=compute_dtype,
+            enabled=device.type == "cuda" and compute_dtype != torch.float32,
+        ):
+            kv_cache, frame0_hidden = self.action_head.warmup_frame0_kv_cache(
+                first_frame_latent,
+                prompt_embs,
+                clip_feas,
+            )
+            state_features = self.action_head.model.state_encoder(state, embodiment_id)
+
+            def predict_velocity(
+                noisy_video: torch.Tensor,
+                noisy_action: torch.Tensor,
+                timestep_video: torch.Tensor,
+                timestep_action: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                return self.action_head.predict_rl_velocity_step(
+                    noisy_video=noisy_video,
+                    noisy_action=noisy_action,
+                    timestep_video=timestep_video,
+                    timestep_action=timestep_action,
+                    state=state,
+                    embodiment_id=embodiment_id,
+                    prompt_embs=prompt_embs,
+                    clip_feas=clip_feas,
+                    kv_cache=kv_cache,
+                )
+
+            result = self.rl_readout(
+                request,
+                frame0_hidden=frame0_hidden,
+                state_features=state_features,
+                velocity_prediction=predict_velocity,
+            )
+
+        if isinstance(result, SampleResult):
+            cached_record: TensorBatch = {
+                **result.record,
+                "first_frame_latent": first_frame_latent.detach(),
+                "clip_feas": clip_feas.detach(),
+                "state": state.detach(),
+                "embodiment_id": embodiment_id.detach(),
+                "text": text.detach(),
+                "text_attention_mask": text_attention_mask.detach(),
+            }
+            return SampleResult(
+                actions=result.actions,
+                record=cached_record,
+                logprobs=result.logprobs,
+                values=result.values,
+            )
+        return result
+
+    def post_fsdp_wrap(self, *, device: torch.device, compute_dtype: torch.dtype) -> None:
+        """Verify materialized tensors and place rotary frequencies after wrapping."""
+        super().post_fsdp_wrap(device=device, compute_dtype=compute_dtype)
+        self.action_head._device = device
+        dit = self.action_head.model
+        dit.freqs = [freq.to(device=device) for freq in dit.freqs]
+        dit.freqs_action = dit.freqs_action.to(device=device)
+        dit.freqs_state = dit.freqs_state.to(device=device)
+        self.set_frozen_modules_to_eval_mode()
 
     @classmethod
     def from_pretrained(cls, cfg: Any) -> "DreamZeroPolicy":
@@ -394,20 +726,23 @@ class DreamZeroPolicy(PreTrainedPolicy):
         )
 
     def forward(
-        self, batch: dict[str, Tensor], reduction: str = "mean"
-    ) -> tuple[Tensor, dict[str, Tensor]]:
-        """Run a training step.
+        self,
+        batch: dict[str, Tensor] | ObservationBatch | ReplayRequest,
+        reduction: str = "mean",
+    ) -> tuple[Tensor, dict[str, Tensor]] | SampleResult | ReplayResult:
+        """Run a training step or RL rollout/replay request.
 
         Args:
-            batch: Dict containing keys consumed by ``WANPolicyHead.forward``:
-                ``images``, ``text``, ``text_attention_mask``, ``state``,
-                ``action``, ``embodiment_id``, ``action_mask``, ``has_real_action``.
-            reduction: Always ``"mean"`` for now; per-sample reduction is
-                a P1 feature.
+            batch: Training dict consumed by WANPolicyHead.forward, or an RL
+                ObservationBatch / ReplayRequest handled by DreamZeroRLHooks.
+            reduction: Always "mean" for supervised training.
 
-        Returns the total ``loss`` for backward and detached component metrics
-        for logging.
+        Returns:
+            Either (loss, log_loss_dict) for supervised training, or
+            SampleResult / ReplayResult for RL requests.
         """
+        if isinstance(batch, (ObservationBatch, ReplayRequest)):
+            return self.forward_request(batch)
         prepared_batch = self._prepare_action_input(batch)
         action_input = (
             prepared_batch

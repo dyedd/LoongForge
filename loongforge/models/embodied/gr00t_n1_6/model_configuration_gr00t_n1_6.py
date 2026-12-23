@@ -31,9 +31,13 @@ the ``model_cfg`` instance passed alongside.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import os
-from typing import Any, Dict
+from typing import Any
+
+from pydantic import JsonValue
+
+from loongforge.models.embodied.gr00t.config import Gr00tNetworkValue, Gr00tProcessingConfig
 
 
 _DEFAULT_EAGLE_ASSETS = "aravindhs-NV/eagle3-processor-groot-n1d6"
@@ -45,6 +49,12 @@ class GrootN1d6ModelConfig:
     """GR00T-N1.6 model-structure config (maps to YAML ``model:`` section)."""
 
     model_type: str = "Gr00tN1d6"
+    checkpoint_metadata: dict[str, JsonValue] = field(default_factory=dict, metadata={"omegaconf_ignore": True})
+    """HF configuration and training provenance retained from the checkpoint."""
+    processor_config: Gr00tProcessingConfig = field(
+        default_factory=Gr00tProcessingConfig, metadata={"omegaconf_ignore": True}
+    )
+    """Resolved observation normalization, image transforms, and action decoding options."""
 
     # Backbone identity (structure, also consumed by data-side collator)
     base_model_path: str = _DEFAULT_BASE_MODEL
@@ -58,6 +68,12 @@ class GrootN1d6ModelConfig:
     action_horizon: int = 50
     max_action_dim: int = 128
     max_state_dim: int = 128
+    state_history_length: int = 1
+    """Consecutive state timesteps concatenated into one state token."""
+    strict_action_padding_mask: bool | None = None
+    """Exclude unused action coordinates and horizon tokens during RL prediction."""
+    strict_vl_padding_mask: bool | None = None
+    """Exclude padded VL tokens during RL attention."""
 
     # Embedding / backbone structure
     hidden_size: int = 1024
@@ -75,7 +91,7 @@ class GrootN1d6ModelConfig:
     # DiT / diffusion structure
     use_alternate_vl_dit: bool = True
     attend_text_every_n_blocks: int = 2
-    diffusion_model_cfg: Dict[str, Any] = field(
+    diffusion_model_cfg: dict[str, Gr00tNetworkValue] = field(
         default_factory=lambda: {
             "positional_embeddings": None,
             "num_layers": 32,
@@ -108,6 +124,10 @@ class GrootN1d6ModelConfig:
     tune_vlln: bool = True
     use_bf16: bool = True
 
+    def to_dict(self) -> dict[str, JsonValue]:
+        """Expose model configuration to adapter libraries."""
+        return asdict(self)
+
     @classmethod
     def from_config(cls, cfg: Any) -> "GrootN1d6ModelConfig":
         """Return the typed ModelConfig instance (passthrough) or build from dict/obj.
@@ -135,6 +155,8 @@ class GrootN1d6ModelConfig:
         return cls(**values)
 
     def __post_init__(self) -> None:
+        if self.state_history_length < 1:
+            raise ValueError("state_history_length must be positive")
         # frozen dataclass: mutate via object.__setattr__ for env-driven overrides.
         checkpoint_path = os.environ.get("CHECKPOINT_PATH")
         if checkpoint_path:

@@ -1084,7 +1084,7 @@ def _resume_dcp(model, optimizer, scheduler, checkpoint_path, ctx, restore_rng):
             )
     else:
         # Caller wants deferred restore — synthesize a world-sized list.
-        rng_per_rank = _gather_rng_for_deferred(rng_local, ctx)
+        rng_per_rank = gather_rng_for_deferred_restore(rng_local, ctx)
 
     dl_state = _load_rank_dataloader(checkpoint_path, ctx)
 
@@ -1151,24 +1151,20 @@ def _save_aux_per_rank(path, ctx, dataloader_state):
         os.makedirs(dl_dir, exist_ok=True)
     ctx.barrier()
 
-    torch.save(_capture_rank_rng(ctx), os.path.join(rng_dir, f"rng_rank{ctx.rank}.pt"))
+    torch.save(capture_rank_rng_state(ctx), os.path.join(rng_dir, f"rng_rank{ctx.rank}.pt"))
 
     if dataloader_state:
         torch.save(dataloader_state, os.path.join(dl_dir, f"dl_rank{ctx.rank}.pt"))
 
 
-def _capture_rank_rng(ctx) -> dict:
+def capture_rank_rng_state(ctx) -> dict:
+    """Capture this rank's Python, NumPy, and Torch RNG state."""
     return {
         "python": random.getstate(),
         "numpy": np.random.get_state(),
         "torch_cpu": torch.get_rng_state(),
         "torch_cuda": torch.cuda.get_rng_state(ctx.device) if ctx.device.type == "cuda" else None,
     }
-
-
-def capture_rank_rng_state(ctx) -> dict:
-    """Public backend hook for capturing this rank's exact RNG state."""
-    return _capture_rank_rng(ctx)
 
 
 def _set_rank_rng(rng: dict, ctx):
@@ -1193,7 +1189,7 @@ def _load_rank_dataloader(checkpoint_path, ctx) -> dict:
     return torch.load(f, map_location="cpu", weights_only=False) or {}
 
 
-def _gather_rng_for_deferred(rng_local, ctx):
+def gather_rng_for_deferred_restore(rng_local, ctx):
     """Build a world-sized RNG list for callers that defer restoration."""
     if rng_local is None:
         return None
@@ -1202,11 +1198,6 @@ def _gather_rng_for_deferred(rng_local, ctx):
     out = [None] * ctx.world_size
     dist.all_gather_object(out, rng_local)
     return out
-
-
-def gather_rng_for_deferred_restore(rng_local, ctx):
-    """Public backend hook for assembling deferred per-rank RNG state."""
-    return _gather_rng_for_deferred(rng_local, ctx)
 
 
 def get_dmuon_weights(
@@ -1593,7 +1584,7 @@ def _save_training_state(
     else:
         optim_sd = optimizer.state_dict()
 
-    local_rng = _capture_rank_rng(ctx)
+    local_rng = capture_rank_rng_state(ctx)
     if ctx.is_distributed:
         rng_per_rank = [None] * ctx.world_size
         dist.all_gather_object(rng_per_rank, local_rng)

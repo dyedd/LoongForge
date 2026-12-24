@@ -34,7 +34,6 @@ from loongforge.engines.torch.distributed.deepspeed import (
     is_deepspeed_engine,
     resolve_deepspeed_export_format,
 )
-from loongforge.engines.torch.distributed.fp8_utils.backend import fp8_forward_context
 from loongforge.engines.torch.distributed.parallel import prepare_tensor_wise_module
 from loongforge.engines.torch.distributed.utils import freeze_modules, unwrap_model
 from loongforge.engines.torch.optimizer.grad_clip import (
@@ -607,9 +606,9 @@ class FinetuneTrainer:
         if hasattr(matmul, "allow_fp16_reduced_precision_reduction"):
             matmul.allow_fp16_reduced_precision_reduction = False
 
-    def _fp8_forward_ctx(self) -> AbstractContextManager[None]:
-        """Return the FP8 forward context, or a no-op when ``--fp8`` is off."""
-        return fp8_forward_context(self.training_args)
+    def _fp8_forward_ctx(self) -> AbstractContextManager[None] | None:
+        """Return a trainer-specific FP8 context, or ``None`` to use TorchEngine's default."""
+        return None
 
     def _captured_train_step(self) -> Callable[[], tuple[dict[str, float], float]] | None:
         """Return a captured full-iteration update callable when active, else ``None``."""

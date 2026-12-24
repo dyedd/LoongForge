@@ -313,11 +313,6 @@ class GrootN1d7Trainer(FinetuneTrainer):
         super()._setup()
         set_seed(self.training_args.seed)
 
-    def _on_train_begin(self) -> None:
-        """Log the complete GR00T-N1.7 module tree once before training."""
-        super()._on_train_begin()
-        # The full module tree is intentionally omitted to keep startup logs compact.
-
     def _wrap_model_for_training(self, model: nn.Module) -> nn.Module:
         """Wrap the model, installing the CUDA graph runner when enabled."""
         runner_type = _select_cuda_graph_runner_type(self)

@@ -222,7 +222,7 @@ class TrainingLogger:
     """Handles training metrics logging, W&B integration, and progress tracking.
 
     This class centralizes all logging-related functionality that was previously
-    scattered in TorchTrainer. It provides:
+    scattered in the training loop. It provides:
       - Metrics collection and formatting
       - W&B integration
       - JSONL metrics export

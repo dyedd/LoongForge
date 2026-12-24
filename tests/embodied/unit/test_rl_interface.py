@@ -17,7 +17,7 @@ import torch
 from omegaconf import OmegaConf
 from torch import nn
 
-from loongforge.engines.torch.runner import TorchEngine, TorchTrainer
+from loongforge.engines.torch.runner import TorchEngine, run_training_loop
 from loongforge.models.catalog import get_config_path
 from loongforge.models.embodied.registry import MODEL_REGISTRY, build_rl_model, resolve_model_recipe
 from loongforge.models.embodied.rl.interface import (
@@ -25,6 +25,7 @@ from loongforge.models.embodied.rl.interface import (
     RLModelConfig,
     RLPolicyMixin,
 )
+from loongforge.training.embodied.sft import FinetuneTrainer
 from loongforge.training.torch_args import TrainingArgs
 
 
@@ -142,70 +143,17 @@ def test_optimizer_and_gr00t_package_exports_resolve_cleanly() -> None:
             assert getattr(package, export_name) is not None
 
 
-def test_torch_trainer_properties_stay_consistent_after_engine_bind() -> None:
-    """After TorchEngine binds state, trainer getters and setters operate on engine state."""
-
-    class _MinimalTrainer(TorchTrainer):
-        def _build_model(self) -> nn.Module:
-            return nn.Linear(2, 2)
-
-        def _build_dataloaders(self) -> dict[str, torch.utils.data.DataLoader]:
-            return {}
-
-        def _train_forward(self, batch: object) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-            raise NotImplementedError
-
-        def _forward_backward(self) -> dict[str, float]:
-            return {}
-
-        def _backward_loss(
-            self,
-            loss: torch.Tensor,
-            log_loss_dict: dict[str, torch.Tensor],
-            log_dict: dict[str, float],
-            grad_accum: int,
-        ) -> None:
-            raise NotImplementedError
-
-        def _build_optimizer(self, model: nn.Module | None = None) -> torch.optim.Optimizer:
-            return self._ensure_engine().build_optimizer(self._require_model(model))
-
-        def _build_scheduler(
-            self, optimizer: torch.optim.Optimizer | None = None
-        ) -> torch.optim.lr_scheduler.LRScheduler:
-            return self._ensure_engine().build_scheduler(self._require_optimizer(optimizer))
-
-        def _clip_gradients(self, max_norm: float) -> float:
-            return 0.0
-
-        def _clean_nan_gradients(self) -> None:
-            return None
-
-        def _load_pretrained(self, path: str) -> None:
-            return None
-
-        def _handle_resume(self, path: str, step: int, epoch: int) -> None:
-            return None
-
-        def _freeze_modules(self, freeze_str: str) -> None:
-            return None
-
-        def _save_checkpoint(self) -> str | None:
-            return None
-
-        def _init_data_iterator(self, name: str) -> None:
-            return None
-
-        def _advance_epoch(self, name: str) -> None:
-            return None
-
-        def _fetch_batch(self, dl_name: str) -> object:
-            raise NotImplementedError
+def test_finetune_trainer_composes_torch_engine_consistently() -> None:
+    """FinetuneTrainer directly composes TorchEngine without a TorchTrainer ABC layer."""
+    runner_mod = importlib.import_module("loongforge.engines.torch.runner")
+    assert "TorchTrainer" not in runner_mod.__all__
+    assert callable(run_training_loop)
+    assert FinetuneTrainer.__bases__ == (object,)
 
     args = TrainingArgs(dtype="fp32", distributed_strategy="ddp", lr_decay_style="constant")
     engine = TorchEngine(args, device=torch.device("cpu"), rank=0, world_size=1, timeout=timedelta(seconds=30))
     try:
-        trainer = _MinimalTrainer(args, None, None)
+        trainer = FinetuneTrainer(args, None, None)
         trainer.engine = engine
         trainer.ctx = engine.context
         initial_model = nn.Linear(2, 2)

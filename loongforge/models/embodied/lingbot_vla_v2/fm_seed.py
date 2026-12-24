@@ -39,7 +39,7 @@ def seed_fm_step(seed, completed_steps, local_rank):
     function of how much RNG the setup consumed (teachers, tensor_wise optimizer,
     torch.compile) -- so the same batch and the same weights give a different
     fm loss in a different trainer, and every rank draws the *same* noise and
-    the same timesteps because all ranks share one seed (TorchTrainer seeds
+    the same timesteps because all ranks share one seed (FinetuneTrainer seeds
     every rank identically on purpose). The seed formula is the benchmark
     lingbot-vla-v2 one (tasks/vla/train_lingbotvla.py), including the rank
     term that breaks that symmetry:

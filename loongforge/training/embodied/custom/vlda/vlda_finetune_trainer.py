@@ -116,7 +116,7 @@ class VLDAFinetuneTrainer(FinetuneTrainer):
         return loaders
 
     def _on_step_end(self, metrics):
-        # TorchTrainer records completed_steps before this hook. The original
+        # TorchEngine records completed_steps before this hook. The original
         # VLDA schedule uses the just-finished step's zero-based index.
         fraction = (self.completed_steps - 1) / self.train_iters
         momentum = self.model_cfg.ema_start + fraction * (self.model_cfg.ema_end - self.model_cfg.ema_start)

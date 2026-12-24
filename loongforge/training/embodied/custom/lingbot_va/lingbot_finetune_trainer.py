@@ -69,7 +69,7 @@ class LingBotFinetuneTrainer(FinetuneTrainer):
 
     The optimizer-step orchestration, gradient accumulation, loss-health guard,
     logging, checkpoint cadence, and scheduler lifecycle are inherited from
-    ``FinetuneTrainer``/``TorchTrainer``. Only LingBot's nested FSDP2, DTensor
+    ``FinetuneTrainer``. Only LingBot's nested FSDP2, DTensor
     gradient helper wiring, precision diagnostics, and final-checkpoint policy
     remain here.
     """

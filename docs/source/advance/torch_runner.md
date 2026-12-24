@@ -1,12 +1,12 @@
 # Torch Engine and Runner
 
-`loongforge.engines.torch.runner` is the single execution entrypoint for the Torch engine. It provides two public classes, `TorchEngine` and `TorchTrainer`, so both supervised fine-tuning trainers and external training runtimes share one implementation of distributed wrapping, precision, optimization, residency, and checkpoint state.
+`loongforge.engines.torch.runner` is the single execution entrypoint for the Torch engine. It exposes `TorchEngine` and `run_training_loop()`, so both supervised fine-tuning trainers and external training runtimes share one implementation of distributed wrapping, precision, optimization, residency, checkpoint state, and iteration cadence.
 
 ## Architecture and Module Layout
 
 The Torch engine separates execution lifecycle from distributed primitives, optimizers, and shared utilities:
 
-- `loongforge/engines/torch/runner.py`: defines `TorchEngine`, `TorchTrainer`, `ModelArgument`, and `ModelResult`.
+- `loongforge/engines/torch/runner.py`: defines `TorchEngine`, `run_training_loop`, `ModelArgument`, `ModelResult`, and `StructuredPayload`.
 - `loongforge/engines/torch/distributed/`: owns `parallel.py` (model preparation, wrapping, `MetaModelInitializer`, `ModelPretrainedLoader`, and `ModelResidency`), `checkpoint.py` (`CheckpointValue`, weight export/load, and DCP/PT checkpoints), `utils.py` (`freeze_modules` and `ModelForwardInputDtypePolicy`), `ddp_utils/`, `fsdp_utils/`, and `fp8_utils/`.
 - `loongforge/engines/torch/optimizer/`: owns `optimizer.py` (`OptimizerParamGroup`), `lr_scheduler.py`, `dmuon.py`, and `tensor_wise_optimizer/`.
 - `loongforge/engines/torch/utils/`: owns `runtime.py` (`DTYPES`, `parse_dtype_from_str`, RNG utilities) and `lora.py` (`inject_lora_adapter`, `load_adapter_into_model`).
@@ -25,9 +25,9 @@ The Torch engine separates execution lifecycle from distributed primitives, opti
 | Residency and weights | `offload_model()`, `onload_model()`, `offload_optimizer()`, `onload_optimizer()`, `inference_context()`, `export_weights()`, `load_weights()` | Moves parameters, retained gradients, and optimizer states between accelerator and host memory while preserving buffer aliases. `export_weights(..., trainable_only=True)` exports only trainable parameters and required buffers across DDP and FSDP2. |
 | Checkpoints and teardown | `save_checkpoint()`, `load_checkpoint()`, `close()` | Persists and restores model weights, optimizer state, step counters, RNG state, and caller-provided `extra_state` in PT or DCP format (with optional asynchronous save). `close()` waits for pending async saves, clears caches, and destroys only process groups created by the engine. |
 
-## `TorchTrainer` Extension Hooks
+## `FinetuneTrainer` Composition and Extension Hooks
 
-`TorchTrainer` drives the epoch/iteration loop, data iteration, logging, and profiling on top of a single `TorchEngine` instance for all distributed strategies, including DeepSpeed. `FinetuneTrainer` in `loongforge/training/embodied/sft.py` inherits from `TorchTrainer`, and model-specific trainers under `loongforge/training/embodied/custom/` override only the operation-level hooks they need:
+`FinetuneTrainer` in `loongforge/training/embodied/sft.py` directly composes a single `TorchEngine` instance for all distributed strategies (including DeepSpeed) and delegates iteration, profiling, logging, manual GC, and checkpoint cadence to `run_training_loop()`. Model-specific trainers under `loongforge/training/embodied/custom/` inherit directly from `FinetuneTrainer` and override only the operation-level hooks they need:
 
 - `_wrap_model_for_training(model)`: return a wrapped model when a family needs custom DDP graph synchronization or nested FSDP2 sharding.
 - `_build_optimizer(model)`: customize parameter grouping or optimizer selection (for example, capturable AdamW or TensorWise inner optimizers).

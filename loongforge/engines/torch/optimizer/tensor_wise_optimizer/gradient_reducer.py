@@ -329,14 +329,9 @@ class GradientReducer:
             self._reclaim_completed()
             while self._inflight and self._inflight_bytes >= self._inflight_limit:
                 self._complete(self._inflight.pop(0))
-            self._launch(bucket)
+            self._launch_whole_tensor(bucket)
             self._inflight.append(bucket)
             self._next += 1
-
-    @torch.no_grad()
-    def _launch(self, bucket):
-        """Pack one bucket into a flat buffer and start its collective."""
-        self._launch_whole_tensor(bucket)
 
     @torch.no_grad()
     def _launch_whole_tensor(self, bucket):
